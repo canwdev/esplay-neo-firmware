@@ -296,6 +296,7 @@ bool audio_ui_build(audio_ui_t *ui, lv_obj_t *screen,
   ui->lyric_count         = -1;
   ui->lyric_anim_mask     = 0;
   ui->lyric_anim_running  = false;
+  ui->marquee_enabled     = true;
   for (int i = 0; i < AUDIO_UI_LYRIC_POOL; i++)
     ui->lyric_row_group[i] = AUDIO_UI_LYRIC_SENTINEL;
 
@@ -791,8 +792,8 @@ void audio_ui_update(audio_ui_t *ui, bool force, const audio_ui_snap_t *snap) {
   (void)force;
   if (!ui || !snap)
     return;
-  /* No point updating widgets the user cannot see. */
-  if (!ui_backlight_is_on())
+  /* Keep updating in semi-off; only fully off stops screen updates. */
+  if (ui_backlight_is_off())
     return;
   if (!ui->progress_bar || !ui->time_pos_label || !ui->status_label)
     return;
@@ -872,6 +873,17 @@ void audio_ui_update(audio_ui_t *ui, bool force, const audio_ui_snap_t *snap) {
     }
   }
 
+}
+
+void audio_ui_set_marquee_enabled(audio_ui_t *ui, bool enabled) {
+  if (!ui || ui->marquee_enabled == enabled)
+    return;
+  ui->marquee_enabled = enabled;
+  if (!ui->tech_label || !lv_obj_is_valid(ui->tech_label))
+    return;
+  lv_label_set_long_mode(ui->tech_label,
+                         enabled ? LV_LABEL_LONG_MODE_SCROLL_CIRCULAR
+                                 : LV_LABEL_LONG_MODE_CLIP);
 }
 
 /* ---- close ---- */

@@ -496,7 +496,9 @@ static bool preview_audio_can_open(const char *path) {
 static void preview_audio_update_ui(bool force) {
   if (!s_active)
     return;
-  if (!ui_backlight_is_on())
+  bool fully_off = ui_backlight_is_off();
+  audio_ui_set_marquee_enabled(&s_ui, !fully_off);
+  if (fully_off)
     return;
 
   /* Lyrics need tight timing; update them on every poll tick (20 ms) instead

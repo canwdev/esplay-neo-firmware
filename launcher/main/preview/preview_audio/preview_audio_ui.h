@@ -64,6 +64,7 @@ typedef struct {
   int32_t  lyric_anim_h1[AUDIO_UI_LYRIC_POOL];
   uint32_t lyric_anim_mask;
   bool     lyric_anim_running;
+  bool     marquee_enabled;
 } audio_ui_t;
 
 /* Snapshot of playback state passed to audio_ui_update. */
@@ -111,6 +112,9 @@ void audio_ui_clear_cover(audio_ui_t *ui);
 
 /** Update the scrolling multi-line lyric window for @a current_group. */
 void audio_ui_update_lyrics(audio_ui_t *ui, int current_group, bool force);
+
+/** Enable/disable the technical-info marquee scrolling animation. */
+void audio_ui_set_marquee_enabled(audio_ui_t *ui, bool enabled);
 
 /** Detach chrome and null-out all widget pointers. */
 void audio_ui_close(audio_ui_t *ui);

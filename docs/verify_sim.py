@@ -63,11 +63,12 @@ ACTIONS = [
     (23300, "RIGHT", True), (23420, "RIGHT", False),
     (23900, "RIGHT", True), (24020, "RIGHT", False),
     (24500, "LEFT", True), (24620, "LEFT", False),
-    # Theme -> Screen Off -> Reboot -> Screen Test
+    # Theme -> Screen Off -> Stay On While Plugged -> Reboot -> Screen Test
     (25100, "DOWN", True), (25220, "DOWN", False),
     (25700, "DOWN", True), (25820, "DOWN", False),
     (26300, "DOWN", True), (26420, "DOWN", False),
-    (27000, "A", True), (27120, "A", False),
+    (26800, "DOWN", True), (26920, "DOWN", False),
+    (27400, "A", True), (27520, "A", False),
     # Screen Test: cycle to Gamut (8th) then one step back
     (28000, "RIGHT", True), (28120, "RIGHT", False),
     (28600, "RIGHT", True), (28720, "RIGHT", False),

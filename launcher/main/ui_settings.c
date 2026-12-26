@@ -5,6 +5,7 @@
 #include "hal_settings.h"
 #include "hal_storage.h"
 #include "hal_system.h"
+#include "input_bridge.h"
 #include "input_repeat.h"
 #include "platform_log.h"
 #include "platform_mem.h"
@@ -33,6 +34,7 @@ typedef enum {
   ROW_METADATA,
   ROW_THEME,
   ROW_BACKLIGHT_TIMEOUT,
+  ROW_KEEP_ON_CHARGING,
   ROW_RESTART,
   ROW_SCREEN_TEST,
   ROW_COUNT
@@ -51,6 +53,7 @@ static int32_t s_volume = 50;
 static int32_t s_music_metadata = 1;
 static int32_t s_theme = 0;
 static int32_t s_backlight_timeout = 30;
+static int32_t s_keep_on_charging = 1;
 static ui_chrome_t s_chrome;
 static input_repeat_state_t s_nav_repeat;
 
@@ -92,6 +95,11 @@ static void settings_save_volume(void) {
 
 static void settings_save_metadata(void) {
   hal_settings_save(SettingMusicMetadata, s_music_metadata);
+}
+
+static void settings_save_keep_on_charging(void) {
+  hal_settings_save(SettingKeepScreenOnCharging, s_keep_on_charging);
+  ui_backlight_set_keep_on_charging(s_keep_on_charging != 0);
 }
 
 static void settings_save_theme(void) {
@@ -141,6 +149,11 @@ static void settings_update_row_label(settings_row_t row) {
       settings_label_set(s_row_labels[row], buf);
     }
     break;
+  case ROW_KEEP_ON_CHARGING:
+    settings_label_set(s_row_labels[row],
+                       s_keep_on_charging ? "Stay On While Plugged: On"
+                                          : "Stay On While Plugged: Off");
+    break;
   default:
     break;
   }
@@ -154,6 +167,7 @@ static void settings_update_row_labels(void) {
   settings_update_row_label(ROW_METADATA);
   settings_update_row_label(ROW_THEME);
   settings_update_row_label(ROW_BACKLIGHT_TIMEOUT);
+  settings_update_row_label(ROW_KEEP_ON_CHARGING);
 }
 
 static lv_obj_t *settings_focused_obj(void) {
@@ -179,7 +193,7 @@ static const input_repeat_config_t *settings_adjust_repeat_for_obj(lv_obj_t *obj
   if (row == ROW_BRIGHTNESS || row == ROW_VOLUME)
     return &s_settings_adjust_repeat;
   if (row == ROW_METADATA || row == ROW_THEME ||
-      row == ROW_BACKLIGHT_TIMEOUT)
+      row == ROW_BACKLIGHT_TIMEOUT || row == ROW_KEEP_ON_CHARGING)
     return &s_settings_discrete_repeat;
   return NULL;
 }
@@ -265,12 +279,19 @@ static bool settings_adjust_obj(lv_obj_t *obj, int delta, int scale) {
     settings_adjust_timeout(delta);
     return true;
   }
+  if (row == ROW_KEEP_ON_CHARGING) {
+    s_keep_on_charging = (delta > 0) ? 1 : 0;
+    settings_save_keep_on_charging();
+    settings_update_row_label(ROW_KEEP_ON_CHARGING);
+    return true;
+  }
   return false;
 }
 
 static bool settings_activate_obj(lv_obj_t *obj) {
   settings_row_t row = settings_row_from_obj(obj);
   if (row == ROW_BACK) {
+    input_bridge_block_enter_until_release();
     ui_home_create();
     return true;
   }
@@ -278,6 +299,12 @@ static bool settings_activate_obj(lv_obj_t *obj) {
     s_music_metadata = !s_music_metadata;
     settings_save_metadata();
     settings_update_row_label(ROW_METADATA);
+    return true;
+  }
+  if (row == ROW_KEEP_ON_CHARGING) {
+    s_keep_on_charging = !s_keep_on_charging;
+    settings_save_keep_on_charging();
+    settings_update_row_label(ROW_KEEP_ON_CHARGING);
     return true;
   }
   if (row == ROW_RESTART) {
@@ -434,10 +461,13 @@ void ui_settings_load_persisted(void) {
     s_backlight_timeout = 30;
   if (hal_settings_load(SettingMusicMetadata, &s_music_metadata) != 0)
     s_music_metadata = 1;
+  if (hal_settings_load(SettingKeepScreenOnCharging, &s_keep_on_charging) != 0)
+    s_keep_on_charging = 1;
   if (s_music_metadata)
     s_music_metadata = 1;
   else
     s_music_metadata = 0;
+  s_keep_on_charging = s_keep_on_charging ? 1 : 0;
   s_theme = settings_migrate_theme(s_theme);
 
   if (s_brightness < 10)
@@ -454,6 +484,7 @@ void ui_settings_load_persisted(void) {
   hal_display_set_brightness((uint8_t)s_brightness);
   ui_backlight_set_brightness_cache((uint8_t)s_brightness);
   hal_audio_set_volume((uint8_t)s_volume);
+  ui_backlight_set_keep_on_charging(s_keep_on_charging != 0);
 
   int32_t eq_preset = 0;
   hal_settings_load(SettingEqPreset, &eq_preset);
@@ -520,6 +551,7 @@ void ui_settings_create(void) {
       {ROW_METADATA, LV_SYMBOL_FILE, "Music Metadata"},
       {ROW_THEME, LV_SYMBOL_TINT, "Theme"},
       {ROW_BACKLIGHT_TIMEOUT, LV_SYMBOL_EYE_OPEN, "Screen Off"},
+      {ROW_KEEP_ON_CHARGING, LV_SYMBOL_CHARGE, "Stay On While Plugged"},
       {ROW_RESTART, LV_SYMBOL_REFRESH, "Reboot"},
       {ROW_SCREEN_TEST, LV_SYMBOL_IMAGE, "Screen Test"},
   };
@@ -602,7 +634,10 @@ void ui_settings_create(void) {
   g_ui.current_page = PAGE_SETTINGS;
 }
 
-void ui_settings_handle_back(void) { ui_home_create(); }
+void ui_settings_handle_back(void) {
+  input_bridge_block_enter_until_release();
+  ui_home_create();
+}
 
 void ui_settings_on_nav_key(uint32_t lv_key) {
   if (g_ui.current_page != PAGE_SETTINGS)

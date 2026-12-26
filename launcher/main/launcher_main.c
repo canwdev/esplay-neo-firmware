@@ -46,7 +46,8 @@ void app_tick(void) {
 #define MAIN_LOOP_MAX_DELAY_DIMMED_MS 100
 
 void lvgl_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map) {
-  hal_display_flush(area->x1, area->y1, area->x2, area->y2, px_map);
+  if (!ui_backlight_is_off())
+    hal_display_flush(area->x1, area->y1, area->x2, area->y2, px_map);
   lv_display_flush_ready(disp);
 }
 

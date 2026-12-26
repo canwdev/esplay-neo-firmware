@@ -15,6 +15,7 @@ typedef enum Setting {
   SettingMusicSessionPath,
   SettingEqPreset,
   SettingMusicMetadata,
+  SettingKeepScreenOnCharging,
   SettingMax,
 } Setting;
 
