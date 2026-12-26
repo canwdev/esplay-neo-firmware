@@ -62,6 +62,9 @@ dkms.conf
 # misc
 *.stackdump
 
+# 保留仓库内置的环境加载脚本
+!activate-idf.cmd
+
 managed_components/
 /.idea
 /dist

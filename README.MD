@@ -17,7 +17,7 @@
 - **图片查看器** — 目前仅支持 BMP
 - **设置** — 亮度、音量、主题、熄屏、重启、LCD 测试
 - **中日韩字体**（Vonwaon 12px）
-- **PC 模拟器**（可选）— 桌面端 UI 开发，见 [launcher/sim/README.md](launcher/sim/README.md)
+- **PC 模拟器**（可选）— 桌面端 UI 开发，见 [docs/SIMULATOR.md](docs/SIMULATOR.md)
 
 **不包含**：AppFS 多应用、WiFi / HTTP 传 ROM、独立 Music 页（见 [AGENTS.md](AGENTS.md)）。
 
@@ -45,8 +45,10 @@ idf.py flash monitor
 
 | 文件                                             | 说明                                                              |
 | ------------------------------------------------ | ----------------------------------------------------------------- |
-| [AGENTS.md](AGENTS.md)                           | **主文档** — 项目现状、功能、分区、构建、编码约定、Simulator 指引 |
-| [docs/RETRO-GO.md](docs/RETRO-GO.md)             | Retro-Go 模拟器整合原理与刷入指南                                  |
-| [launcher/sim/README.md](launcher/sim/README.md) | PC Simulator 构建、按键、testdata                                 |
+| [AGENTS.md](AGENTS.md)                 | **主文档** — 项目现状、功能、分区、构建、编码约定、Simulator 指引 |
+| [docs/RETRO-GO.md](docs/RETRO-GO.md)   | Retro-Go 模拟器整合原理与刷入指南                                  |
+| [docs/SIMULATOR.md](docs/SIMULATOR.md) | PC Simulator 构建、按键、testdata                                 |
+| [docs/FONT.md](docs/FONT.md)           | UI 字体生成与更新说明                                             |
+| [docs/bundle/README.md](docs/bundle/README.md) | 预编译整合包与烧录脚本说明                                |
 
 [↑ 回到顶部](#esplay-neo-firmware)

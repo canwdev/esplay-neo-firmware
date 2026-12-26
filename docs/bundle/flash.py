@@ -21,7 +21,7 @@ FLASH_MAP = [
 
 ESPTOOL = "esptool"
 BAUD = 460800
-PORT = "COM9"
+PORT = "COM6"
 
 def find_esptool():
     if os.name == "nt":

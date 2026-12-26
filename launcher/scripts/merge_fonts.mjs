@@ -85,7 +85,7 @@ function main() {
   for (const fontPath of [PRIMARY_PATH, SECONDARY_PATH]) {
     if (!fs.existsSync(fontPath)) {
       console.error(`Missing source font: ${fontPath}`);
-      console.error(`See ${path.join(SCRIPT_DIR, 'FONT.md')}`);
+      console.error(`See ${path.join(SCRIPT_DIR, '..', '..', 'docs', 'FONT.md')}`);
       process.exit(1);
     }
   }

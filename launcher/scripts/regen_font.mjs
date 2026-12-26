@@ -26,7 +26,7 @@ const OUT_PATH = path.join(ROOT, 'main', 'fonts', `${LV_FONT_NAME}.c`);
 // 1. 检查源字体文件是否存在
 if (!fs.existsSync(FONT_PATH)) {
   console.error(`Missing source font: ${FONT_PATH}`);
-  console.error(`See ${path.join(SCRIPT_DIR, 'FONT.md')}`);
+  console.error(`See ${path.join(SCRIPT_DIR, '..', '..', 'docs', 'FONT.md')}`);
   process.exit(1);
 }
 

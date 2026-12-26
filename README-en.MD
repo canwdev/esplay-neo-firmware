@@ -15,7 +15,7 @@ Firmware for **ESPlay Micro** — SD card file browser, audio/text preview, and 
 - **Preview** — WAV/MP3 , BMP, text (UTF-8 / GB2312) in the file manager
 - **Settings** — brightness, volume, theme, screen off, reboot, LCD test
 - **CJK font** (Vonwaon 12px)
-- **PC Simulator** (optional) — desktop UI development; see [launcher/sim/README.md](launcher/sim/README.md)
+- **PC Simulator** (optional) — desktop UI development; see [docs/SIMULATOR.md](docs/SIMULATOR.md)
 
 **Not included**: AppFS multi-app, WiFi / HTTP ROM upload, standalone Music page (see [AGENTS.md](AGENTS.md)).
 
@@ -43,8 +43,10 @@ For faster UI iteration, flash app only: `idf.py app-flash monitor` (details in 
 
 | File                                             | Description                                                               |
 | ------------------------------------------------ | ------------------------------------------------------------------------- |
-| [AGENTS.md](AGENTS.md)                           | **Main doc** — scope, features, partitions, build, conventions, Simulator |
-| [docs/RETRO-GO.md](docs/RETRO-GO.md)             | Retro-Go emulator integration guide                                       |
-| [launcher/sim/README.md](launcher/sim/README.md) | PC Simulator build, keys, testdata                                        |
+| [AGENTS.md](AGENTS.md)                         | **Main doc** — scope, features, partitions, build, conventions, Simulator |
+| [docs/RETRO-GO.md](docs/RETRO-GO.md)           | Retro-Go emulator integration guide                                       |
+| [docs/SIMULATOR.md](docs/SIMULATOR.md)         | PC Simulator build, keys, testdata                                        |
+| [docs/FONT.md](docs/FONT.md)                   | UI font generation and update guide                                       |
+| [docs/bundle/README.md](docs/bundle/README.md) | Prebuilt bundle and flashing scripts                                      |
 
 [↑ Back to top](#esplay-neo-firmware)
