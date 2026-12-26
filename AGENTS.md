@@ -224,7 +224,8 @@ fmsx,         app,  ota_4,   0x710000, 0x100000,
    - 创建版本标签（如 `v1.0.3`）并推送到 `origin`。
 5. **创建 GitHub Release**
    - 将 `docs/bundle/` 打包为 `bundle.zip`（压缩包内顶层目录为 `bundle/`，与上一个发布一致）。
-   - 执行 `gh release create <tag> bundle.zip --title <tag> --notes-file docs/bundle/README.md --target neo/main`。
+   - Release 说明由“简化刷入步骤 + 对应版本的 CHANGELOG”组成；`docs/bundle/README.md` 保留完整说明，不直接作为 Release 说明。
+   - 执行 `gh release create <tag> bundle.zip --title <tag> --notes-file <临时说明文件> --target neo/main`。
    - 如需更新已上传资产，使用 `gh release upload <tag> bundle.zip --clobber`。
 
 ## 编码约定
