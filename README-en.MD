@@ -48,5 +48,6 @@ For faster UI iteration, flash app only: `idf.py app-flash monitor` (details in 
 | [docs/SIMULATOR.md](docs/SIMULATOR.md)         | PC Simulator build, keys, testdata                                        |
 | [docs/FONT.md](docs/FONT.md)                   | UI font generation and update guide                                       |
 | [docs/bundle/README.md](docs/bundle/README.md) | Prebuilt bundle and flashing scripts                                      |
+| [CHANGELOG.md](CHANGELOG.md)                   | Version change log                                                        |
 
 [↑ Back to top](#esplay-neo-firmware)

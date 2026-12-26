@@ -208,6 +208,25 @@ fmsx,         app,  ota_4,   0x710000, 0x100000,
 | **多应用 AppFS 引导程序** | 仓库中不含 `launcher/bootloader_components/` |
 | **WiFi、HTTP 与 TLS** | 不含热点、文件服务器与网络协议栈；`sdkconfig.defaults` 设置 `CONFIG_ESP_WIFI_ENABLED=n`（当前提交的 `sdkconfig` 为例外，见上） |
 
+## 发布流程
+
+1. **构建与验证**
+   - 加载 ESP-IDF 环境后执行 `idf.py -C launcher build`。
+   - 运行 `python docs/verify_sim.py` 回归。
+2. **准备整合包**
+   - 运行 `python docs/bundle/copy.py` 复制 `launcher.bin`、分区表与 OTA 数据。
+   - 确认 `docs/bundle/bootloader.bin` 是支持 PSRAM 的 Retro-Go bootloader；若本地 Retro-Go 构建产物缺失，保留上一个发布包中的 `bootloader.bin`，不要用 launcher 的回退 bootloader 覆盖。
+   - 确认 `docs/bundle/` 下 Retro-Go 模拟器固件为本次要发布的版本。
+3. **更新文档**
+   - 更新 `CHANGELOG.md`、`README.MD` / `README-en.MD`、截图与 `docs/bundle/README.md`。
+4. **提交与打标签**
+   - 提交改动并推送 `neo/main`。
+   - 创建版本标签（如 `v1.0.3`）并推送到 `origin`。
+5. **创建 GitHub Release**
+   - 将 `docs/bundle/` 打包为 `bundle.zip`（压缩包内顶层目录为 `bundle/`，与上一个发布一致）。
+   - 执行 `gh release create <tag> bundle.zip --title <tag> --notes-file docs/bundle/README.md --target neo/main`。
+   - 如需更新已上传资产，使用 `gh release upload <tag> bundle.zip --clobber`。
+
 ## 编码约定
 
 - **改动保持最小**；不恢复已删除的模块。

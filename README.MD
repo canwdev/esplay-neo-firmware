@@ -50,5 +50,6 @@ idf.py flash monitor
 | [docs/SIMULATOR.md](docs/SIMULATOR.md) | PC Simulator 构建、按键、testdata                                 |
 | [docs/FONT.md](docs/FONT.md)           | UI 字体生成与更新说明                                             |
 | [docs/bundle/README.md](docs/bundle/README.md) | 预编译整合包与烧录脚本说明                                |
+| [CHANGELOG.md](CHANGELOG.md)                     | 版本变更记录                                                       |
 
 [↑ 回到顶部](#esplay-neo-firmware)
