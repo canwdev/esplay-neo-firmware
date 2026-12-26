@@ -79,6 +79,7 @@ static void settings_save_backlight_timeout(void) {
 
 static void settings_save_brightness(void) {
   hal_settings_save(SettingBacklight, s_brightness);
+  ui_backlight_set_brightness_cache((uint8_t)s_brightness);
   hal_display_set_brightness((uint8_t)s_brightness);
 }
 
@@ -90,30 +91,57 @@ static void settings_save_volume(void) {
 static void settings_save_theme(void) {
   hal_settings_save(SettingUiTheme, s_theme);
   ui_theme_set((int)s_theme);
+  if (g_ui.screen)
+    ui_theme_apply_screen(g_ui.screen);
+}
+
+static void settings_label_set(lv_obj_t *lbl, const char *text) {
+  if (!lbl || !lv_obj_is_valid(lbl) || !text)
+    return;
+  const char *cur = lv_label_get_text(lbl);
+  if (cur && strcmp(cur, text) == 0)
+    return;
+  lv_label_set_text(lbl, text);
+}
+
+static void settings_update_row_label(settings_row_t row) {
+  if (row < 0 || row >= ROW_COUNT || !s_row_labels[row])
+    return;
+  char buf[48];
+  switch (row) {
+  case ROW_BRIGHTNESS:
+    snprintf(buf, sizeof(buf), "Brightness: %ld%%", (long)s_brightness);
+    settings_label_set(s_row_labels[row], buf);
+    break;
+  case ROW_VOLUME:
+    snprintf(buf, sizeof(buf), "Volume: %ld%%", (long)s_volume);
+    settings_label_set(s_row_labels[row], buf);
+    break;
+  case ROW_THEME:
+    snprintf(buf, sizeof(buf), "Theme: %s", ui_theme_name((int)s_theme));
+    settings_label_set(s_row_labels[row], buf);
+    break;
+  case ROW_BACKLIGHT_TIMEOUT:
+    if (s_backlight_timeout == 0)
+      settings_label_set(s_row_labels[row], "Screen Off: Never");
+    else {
+      snprintf(buf, sizeof(buf), "Screen Off: %lds",
+               (long)s_backlight_timeout);
+      settings_label_set(s_row_labels[row], buf);
+    }
+    break;
+  default:
+    break;
+  }
 }
 
 static void settings_update_row_labels(void) {
   if (!s_row_labels[ROW_BRIGHTNESS])
     return;
-
-  if (s_row_labels[ROW_BRIGHTNESS])
-    lv_label_set_text_fmt(s_row_labels[ROW_BRIGHTNESS], "Brightness: %ld%%",
-                          (long)s_brightness);
-  if (s_row_labels[ROW_VOLUME])
-    lv_label_set_text_fmt(s_row_labels[ROW_VOLUME], "Volume: %ld%%",
-                          (long)s_volume);
-  if (s_row_labels[ROW_THEME])
-    lv_label_set_text_fmt(s_row_labels[ROW_THEME], "Theme: %s",
-                          ui_theme_name((int)s_theme));
-  if (s_row_labels[ROW_BACKLIGHT_TIMEOUT]) {
-    if (s_backlight_timeout == 0)
-      lv_label_set_text(s_row_labels[ROW_BACKLIGHT_TIMEOUT],
-                        "Screen Off: Never");
-    else
-      lv_label_set_text_fmt(s_row_labels[ROW_BACKLIGHT_TIMEOUT],
-                            "Screen Off: %lds",
-                            (long)s_backlight_timeout);
-  }
+  settings_update_row_label(ROW_BRIGHTNESS);
+  settings_update_row_label(ROW_VOLUME);
+  settings_update_row_label(ROW_THEME);
+  settings_update_row_label(ROW_BACKLIGHT_TIMEOUT);
 }
 
 static lv_obj_t *settings_focused_obj(void) {
@@ -175,7 +203,7 @@ static void settings_adjust_timeout(int delta) {
   s_backlight_timeout = s_timeout_options[cur_idx];
   settings_save_backlight_timeout();
   ui_backlight_set_timeout(s_backlight_timeout);
-  settings_update_row_labels();
+  settings_update_row_label(ROW_BACKLIGHT_TIMEOUT);
 }
 
 static bool settings_adjust_obj(lv_obj_t *obj, int delta, int scale) {
@@ -192,7 +220,7 @@ static bool settings_adjust_obj(lv_obj_t *obj, int delta, int scale) {
     if (s_brightness > 100)
       s_brightness = 100;
     settings_save_brightness();
-    settings_update_row_labels();
+    settings_update_row_label(ROW_BRIGHTNESS);
     return true;
   }
   if (row == ROW_VOLUME) {
@@ -202,7 +230,7 @@ static bool settings_adjust_obj(lv_obj_t *obj, int delta, int scale) {
     if (s_volume > 100)
       s_volume = 100;
     settings_save_volume();
-    settings_update_row_labels();
+    settings_update_row_label(ROW_VOLUME);
     return true;
   }
   if (row == ROW_THEME) {
@@ -211,8 +239,7 @@ static bool settings_adjust_obj(lv_obj_t *obj, int delta, int scale) {
     else
       s_theme = (s_theme + UI_THEME_COUNT - 1) % UI_THEME_COUNT;
     settings_save_theme();
-    settings_update_row_labels();
-    ui_settings_create();
+    settings_update_row_label(ROW_THEME);
     return true;
   }
   if (row == ROW_BACKLIGHT_TIMEOUT) {
@@ -245,55 +272,15 @@ static bool settings_activate_obj(lv_obj_t *obj) {
 #define SETTINGS_ROW_H 24
 #define SETTINGS_ICON_W 20
 
-static void settings_row_apply_focus(lv_obj_t *btn, bool focused) {
-  if (!btn)
-    return;
-
-  lv_color_t bg = focused ? ui_theme_color_focus_bg() : ui_theme_color_panel();
-  lv_color_t fg = focused ? ui_theme_color_accent() : ui_theme_color_text();
-  lv_obj_set_style_bg_color(btn, bg, 0);
-  lv_obj_set_style_text_color(btn, fg, 0);
-
-  for (uint32_t i = 0; i < lv_obj_get_child_cnt(btn); i++) {
-    lv_obj_t *child = lv_obj_get_child(btn, i);
-    if (lv_obj_check_type(child, &lv_label_class))
-      lv_obj_set_style_text_color(child, fg, 0);
-  }
-}
-
-static void settings_info_apply_focus(lv_obj_t *box, bool focused) {
-  if (!box)
-    return;
-
-  lv_color_t bg = focused ? ui_theme_color_focus_bg() : ui_theme_color_panel();
-  lv_color_t title = focused ? ui_theme_color_accent() : ui_theme_color_accent();
-  lv_color_t body = focused ? ui_theme_color_accent() : ui_theme_color_text();
-
-  lv_obj_set_style_bg_color(box, bg, 0);
-  lv_obj_set_style_border_width(box, 0, 0);
-  lv_obj_set_style_outline_width(box, 0, 0);
-
-  for (uint32_t i = 0; i < lv_obj_get_child_cnt(box); i++) {
-    lv_obj_t *child = lv_obj_get_child(box, i);
-    if (!lv_obj_check_type(child, &lv_label_class))
-      continue;
-    lv_obj_set_style_text_color(child, i == 0 ? title : body, 0);
-  }
-}
-
 static lv_obj_t *settings_add_row(lv_obj_t *parent, settings_row_t row,
                                   const char *symbol, const char *text) {
   lv_obj_t *btn = lv_btn_create(parent);
   lv_obj_remove_style_all(btn);
+  ui_theme_style_list_btn(btn);
   lv_obj_set_width(btn, LV_PCT(100));
   lv_obj_set_height(btn, SETTINGS_ROW_H);
   lv_obj_add_flag(btn, LV_OBJ_FLAG_SCROLL_ON_FOCUS);
   lv_obj_remove_flag(btn, LV_OBJ_FLAG_STATE_TRICKLE);
-  lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
-  lv_obj_set_style_border_width(btn, 0, 0);
-  lv_obj_set_style_shadow_width(btn, 0, 0);
-  lv_obj_set_style_outline_width(btn, 0, 0);
-  lv_obj_set_style_radius(btn, 0, 0);
   lv_obj_set_style_pad_top(btn, 0, 0);
   lv_obj_set_style_pad_bottom(btn, 0, 0);
   lv_obj_set_style_pad_left(btn, 6, 0);
@@ -320,7 +307,6 @@ static lv_obj_t *settings_add_row(lv_obj_t *parent, settings_row_t row,
   ui_theme_style_label_row(lbl, SETTINGS_ROW_H);
   lv_label_set_long_mode(lbl, LV_LABEL_LONG_MODE_DOTS);
 
-  settings_row_apply_focus(btn, false);
   s_row_labels[row] = lbl;
   return btn;
 }
@@ -331,19 +317,10 @@ static void settings_row_event_handler(lv_event_t *e) {
 
   if (code == LV_EVENT_FOCUSED) {
     settings_sync_focus_row_from_obj(obj);
-    if (lv_obj_check_type(obj, &lv_button_class))
-      settings_row_apply_focus(obj, true);
-    else
-      settings_info_apply_focus(obj, true);
     return;
   }
-  if (code == LV_EVENT_DEFOCUSED) {
-    if (lv_obj_check_type(obj, &lv_button_class))
-      settings_row_apply_focus(obj, false);
-    else
-      settings_info_apply_focus(obj, false);
+  if (code == LV_EVENT_DEFOCUSED)
     return;
-  }
 
   if (code == LV_EVENT_KEY) {
     uint32_t key = lv_indev_get_key(lv_indev_get_act());
@@ -371,19 +348,14 @@ static void settings_add_info_block(lv_obj_t *parent, const char *title,
                                     const char *body) {
   lv_obj_t *box = lv_obj_create(parent);
   lv_obj_remove_style_all(box);
+  ui_theme_style_list_btn(box);
   lv_obj_set_width(box, LV_PCT(100));
   lv_obj_set_height(box, LV_SIZE_CONTENT);
   lv_obj_set_flex_flow(box, LV_FLEX_FLOW_COLUMN);
-  lv_obj_set_style_bg_opa(box, LV_OPA_COVER, 0);
-  lv_obj_set_style_shadow_width(box, 0, 0);
-  lv_obj_set_style_radius(box, 0, 0);
-  lv_obj_set_style_border_width(box, 0, 0);
-  lv_obj_set_style_outline_width(box, 0, 0);
   lv_obj_set_style_pad_all(box, 8, 0);
   lv_obj_set_style_pad_row(box, 4, 0);
   lv_obj_add_flag(box, LV_OBJ_FLAG_CLICKABLE);
   lv_obj_add_flag(box, LV_OBJ_FLAG_SCROLL_ON_FOCUS);
-  settings_info_apply_focus(box, false);
 
   if (g_ui.input_group) {
     lv_group_add_obj(g_ui.input_group, box);
@@ -445,6 +417,7 @@ void ui_settings_load_persisted(void) {
     s_theme = 0;
 
   hal_display_set_brightness((uint8_t)s_brightness);
+  ui_backlight_set_brightness_cache((uint8_t)s_brightness);
   hal_audio_set_volume((uint8_t)s_volume);
 
   int32_t eq_preset = 0;
@@ -501,50 +474,26 @@ void ui_settings_create(void) {
   lv_obj_add_flag(scroll, LV_OBJ_FLAG_SCROLLABLE);
   ui_theme_style_scroll(scroll);
 
-  s_row_btns[ROW_BACK] = settings_add_row(scroll, ROW_BACK, LV_SYMBOL_LEFT,
-                                          "Back");
-  lv_obj_add_event_cb(s_row_btns[ROW_BACK], settings_row_event_handler,
-                      LV_EVENT_ALL, NULL);
-  lv_group_add_obj(g_ui.input_group, s_row_btns[ROW_BACK]);
-
-  s_row_btns[ROW_BRIGHTNESS] =
-      settings_add_row(scroll, ROW_BRIGHTNESS, LV_SYMBOL_IMAGE,
-                       "Brightness");
-  lv_obj_add_event_cb(s_row_btns[ROW_BRIGHTNESS], settings_row_event_handler,
-                      LV_EVENT_ALL, NULL);
-  lv_group_add_obj(g_ui.input_group, s_row_btns[ROW_BRIGHTNESS]);
-
-  s_row_btns[ROW_VOLUME] =
-      settings_add_row(scroll, ROW_VOLUME, LV_SYMBOL_VOLUME_MAX, "Volume");
-  lv_obj_add_event_cb(s_row_btns[ROW_VOLUME], settings_row_event_handler,
-                      LV_EVENT_ALL, NULL);
-  lv_group_add_obj(g_ui.input_group, s_row_btns[ROW_VOLUME]);
-
-  s_row_btns[ROW_THEME] =
-      settings_add_row(scroll, ROW_THEME, LV_SYMBOL_TINT, "Theme");
-  lv_obj_add_event_cb(s_row_btns[ROW_THEME], settings_row_event_handler,
-                      LV_EVENT_ALL, NULL);
-  lv_group_add_obj(g_ui.input_group, s_row_btns[ROW_THEME]);
-
-  s_row_btns[ROW_BACKLIGHT_TIMEOUT] =
-      settings_add_row(scroll, ROW_BACKLIGHT_TIMEOUT, LV_SYMBOL_EYE_OPEN,
-                       "Screen Off");
-  lv_obj_add_event_cb(s_row_btns[ROW_BACKLIGHT_TIMEOUT],
-                      settings_row_event_handler, LV_EVENT_ALL, NULL);
-  lv_group_add_obj(g_ui.input_group, s_row_btns[ROW_BACKLIGHT_TIMEOUT]);
-
-  s_row_btns[ROW_RESTART] =
-      settings_add_row(scroll, ROW_RESTART, LV_SYMBOL_REFRESH, "Reboot");
-  lv_obj_add_event_cb(s_row_btns[ROW_RESTART], settings_row_event_handler,
-                      LV_EVENT_ALL, NULL);
-  lv_group_add_obj(g_ui.input_group, s_row_btns[ROW_RESTART]);
-
-  s_row_btns[ROW_SCREEN_TEST] =
-      settings_add_row(scroll, ROW_SCREEN_TEST, LV_SYMBOL_IMAGE,
-                       "Screen Test");
-  lv_obj_add_event_cb(s_row_btns[ROW_SCREEN_TEST], settings_row_event_handler,
-                      LV_EVENT_ALL, NULL);
-  lv_group_add_obj(g_ui.input_group, s_row_btns[ROW_SCREEN_TEST]);
+  static const struct {
+    settings_row_t row;
+    const char *symbol;
+    const char *text;
+  } rows[] = {
+      {ROW_BACK, LV_SYMBOL_LEFT, "Back"},
+      {ROW_BRIGHTNESS, LV_SYMBOL_IMAGE, "Brightness"},
+      {ROW_VOLUME, LV_SYMBOL_VOLUME_MAX, "Volume"},
+      {ROW_THEME, LV_SYMBOL_TINT, "Theme"},
+      {ROW_BACKLIGHT_TIMEOUT, LV_SYMBOL_EYE_OPEN, "Screen Off"},
+      {ROW_RESTART, LV_SYMBOL_REFRESH, "Reboot"},
+      {ROW_SCREEN_TEST, LV_SYMBOL_IMAGE, "Screen Test"},
+  };
+  for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+    s_row_btns[rows[i].row] =
+        settings_add_row(scroll, rows[i].row, rows[i].symbol, rows[i].text);
+    lv_obj_add_event_cb(s_row_btns[rows[i].row], settings_row_event_handler,
+                        LV_EVENT_ALL, NULL);
+    lv_group_add_obj(g_ui.input_group, s_row_btns[rows[i].row]);
+  }
 
   settings_update_row_labels();
 

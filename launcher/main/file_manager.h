@@ -9,9 +9,23 @@
 #define FM_MAX_ENTRIES 512
 #define FM_NAME_LEN 128
 
+#define FM_ENTRY_FLAG_DIR          0x01
+#define FM_ENTRY_FLAG_SIZE_KNOWN   0x02
+#define FM_ENTRY_FLAG_SYM_KNOWN    0x04
+#define FM_ENTRY_FLAG_SIZE_VALID   0x08
+
+typedef enum {
+  FM_SYM_FILE = 0,
+  FM_SYM_DIR,
+  FM_SYM_AUDIO,
+  FM_SYM_PREVIEW,
+} fm_sym_kind_t;
+
 typedef struct {
   char name[FM_NAME_LEN];
-  bool is_dir;
+  uint32_t size;
+  uint8_t flags;
+  uint8_t sym_kind;
 } fm_entry_t;
 
 void fm_reset_cwd(void);

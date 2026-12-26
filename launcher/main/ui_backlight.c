@@ -16,7 +16,7 @@ static int32_t s_timeout_ms = BACKLIGHT_TIMEOUT_DEFAULT;
 void ui_backlight_init(void) {
   int32_t saved_bl = 70;
   if (hal_settings_load(SettingBacklight, &saved_bl) == 0) {
-    if (saved_bl < 10) saved_bl = 10;
+    if (saved_bl < 1) saved_bl = 1;
     if (saved_bl > 100) saved_bl = 100;
     s_restore_brightness = (uint8_t)saved_bl;
   }
@@ -33,18 +33,14 @@ void ui_backlight_init(void) {
   hal_display_set_brightness(s_restore_brightness);
 }
 
-static void update_restore_brightness(void) {
-  int32_t saved_bl = s_restore_brightness;
-  if (hal_settings_load(SettingBacklight, &saved_bl) == 0) {
-    if (saved_bl >= 10 && saved_bl <= 100)
-      s_restore_brightness = (uint8_t)saved_bl;
-  }
-
-  int32_t saved_timeout = 30;
-  if (hal_settings_load(SettingBacklightTimeout, &saved_timeout) == 0) {
-      s_timeout_ms = saved_timeout * 1000;
-  }
+void ui_backlight_set_brightness_cache(uint8_t pct) {
+  if (pct < 1)
+    pct = 1;
+  if (pct > 100)
+    pct = 100;
+  s_restore_brightness = pct;
 }
+
 
 void ui_backlight_set_on(bool on) {
   if (s_backlight_on == on) {
@@ -53,7 +49,6 @@ void ui_backlight_set_on(bool on) {
   }
 
   if (on) {
-    update_restore_brightness();
     hal_display_set_brightness(s_restore_brightness);
     platform_log(PLATFORM_LOG_INFO, TAG, "Backlight ON (%d%%)",
                  (int)s_restore_brightness);

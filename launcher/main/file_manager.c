@@ -65,6 +65,7 @@ static bool fm_restore_focus;
 static bool fm_refresh_on_mbox_close = true;
 static fm_entry_t *s_entries = NULL;
 static size_t s_entry_count;
+static size_t s_entry_cap;
 static int s_logical_count;
 static int s_focus_idx;
 static int s_window_start;
@@ -75,6 +76,12 @@ static bool s_open_err;
 static input_repeat_state_t s_nav_repeat;
 static bool s_focus_scroll_active;
 static uint32_t s_focus_scroll_due_ms;
+static int s_row_logic[FM_MAX_VROWS];
+static bool s_row_focus[FM_MAX_VROWS];
+static bool s_row_scroll[FM_MAX_VROWS];
+static int s_last_status_idx = -1;
+static int s_last_status_count = -1;
+static char s_last_size_text[32];
 
 static const input_repeat_config_t s_fm_nav_repeat = {
     .initial_delay_ms = 400,
@@ -89,18 +96,19 @@ static void fm_track_mbox(lv_obj_t *mbox);
 static void fm_style_dialog_btn(lv_obj_t *btn);
 static void fm_apply_dialog_font(lv_obj_t *obj);
 static bool fm_path_exists(const char *path);
-static bool fm_remove_path(const char *path);
+static bool fm_remove_path(const char *path, int depth);
 static void fm_format_tail_path(char *out, size_t out_sz, const char *path);
-static const char *fm_entry_symbol(const char *name, bool is_dir);
+static const char *fm_entry_symbol(fm_entry_t *e);
 static void fm_virtual_sync_rows(void);
 static void fm_update_status_label(void);
 static bool fm_build_path(char *out, size_t out_sz, const char *name);
 static bool fm_is_bmp_filename(const char *name);
 typedef bool (*fm_preview_filter_fn)(const char *name);
 static fm_preview_filter_fn fm_preview_filter_for_name(const char *name);
-static char *fm_build_preview_shared_list(fm_preview_filter_fn filter,
-                                          const char *selected_name,
-                                          int *out_count, int *out_index);
+static char *fm_take_preview_shared_list(fm_preview_filter_fn filter,
+                                         const char *selected_name,
+                                         int *out_count, int *out_index,
+                                         int *out_stride);
 
 static const char *fm_root(void) {
   const char *root = hal_storage_root();
@@ -350,58 +358,62 @@ static fm_preview_filter_fn fm_preview_filter_for_name(const char *name) {
   return NULL;
 }
 
-static char *fm_build_preview_shared_list(fm_preview_filter_fn filter,
-                                          const char *selected_name,
-                                          int *out_count, int *out_index) {
-  int count = 0;
+static char *fm_take_preview_shared_list(fm_preview_filter_fn filter,
+                                         const char *selected_name,
+                                         int *out_count, int *out_index,
+                                         int *out_stride) {
   int index = -1;
-  char *names = NULL;
+  size_t out = 0;
 
   if (out_count)
     *out_count = 0;
   if (out_index)
     *out_index = -1;
+  if (out_stride)
+    *out_stride = 0;
   if (!filter || !selected_name || !s_entries || s_entry_count == 0)
     return NULL;
 
   for (size_t i = 0; i < s_entry_count; i++) {
-    if (!s_entries[i].is_dir && filter(s_entries[i].name))
-      count++;
-  }
-  if (count <= 0)
-    return NULL;
-
-  names = (char *)platform_malloc((size_t)count * FM_NAME_LEN);
-  if (!names)
-    return NULL;
-
-  count = 0;
-  for (size_t i = 0; i < s_entry_count; i++) {
-    if (s_entries[i].is_dir || !filter(s_entries[i].name))
+    fm_entry_t *e = &s_entries[i];
+    if ((e->flags & FM_ENTRY_FLAG_DIR) || !filter(e->name))
       continue;
-    strlcpy(names + (size_t)count * FM_NAME_LEN, s_entries[i].name, FM_NAME_LEN);
-    if (strcmp(s_entries[i].name, selected_name) == 0)
-      index = count;
-    count++;
+    if (strcmp(e->name, selected_name) == 0)
+      index = (int)out;
+    if (out != i)
+      s_entries[out] = *e;
+    out++;
   }
 
-  if (count <= 0 || index < 0) {
-    platform_free(names);
+  if (out == 0 || index < 0) {
+    if (out_count)
+      *out_count = (int)out;
+    if (out_index)
+      *out_index = index;
     return NULL;
   }
+
+  char *names = (char *)s_entries;
+  s_entries = NULL;
+  s_entry_cap = 0;
+  s_entry_count = 0;
 
   if (out_count)
-    *out_count = count;
+    *out_count = (int)out;
   if (out_index)
     *out_index = index;
+  if (out_stride)
+    *out_stride = (int)sizeof(fm_entry_t);
   return names;
 }
 
 int fm_entry_compare(const void *a, const void *b) {
   const fm_entry_t *ea = (const fm_entry_t *)a;
   const fm_entry_t *eb = (const fm_entry_t *)b;
-  if (ea->is_dir != eb->is_dir)
-    return eb->is_dir - ea->is_dir;
+  bool da = (ea->flags & FM_ENTRY_FLAG_DIR) != 0;
+  bool db = (eb->flags & FM_ENTRY_FLAG_DIR) != 0;
+  if (da != db)
+    return db - da;
   return strcasecmp(ea->name, eb->name);
 }
 
@@ -440,8 +452,9 @@ static bool fm_logical_item(int idx, const char **out_name, const char **out_sym
 
   int e = idx - p;
   if (e >= 0 && (size_t)e < s_entry_count) {
-    *out_name = s_entries[e].name;
-    *out_sym  = fm_entry_symbol(s_entries[e].name, s_entries[e].is_dir);
+    fm_entry_t *entry = &s_entries[e];
+    *out_name = entry->name;
+    *out_sym  = fm_entry_symbol(entry);
     if (out_entry_idx)
       *out_entry_idx = e;
     return true;
@@ -529,22 +542,26 @@ static void fm_vrow_apply_single_line(fm_vrow_t *row) {
   ui_theme_style_label_row(row->text_lbl, FM_ROW_H);
 }
 
-static void fm_vrow_set_focus(fm_vrow_t *row, bool focused) {
+static void fm_vrow_set_style(fm_vrow_t *row, bool focused, bool scroll_mode) {
   lv_color_t bg = focused ? ui_theme_color_focus_bg() : ui_theme_color_panel();
   lv_color_t fg = focused ? ui_theme_color_accent() : ui_theme_color_text();
 
-  lv_obj_remove_state(row->btn, LV_STATE_FOCUSED | LV_STATE_FOCUS_KEY);
   lv_obj_set_style_bg_color(row->btn, bg, 0);
   lv_obj_set_style_text_color(row->btn, fg, 0);
   lv_obj_set_style_text_color(row->icon_lbl, fg, 0);
   lv_obj_set_style_text_color(row->text_lbl, fg, 0);
+  lv_label_set_long_mode(row->text_lbl,
+                         scroll_mode ? LV_LABEL_LONG_MODE_SCROLL_CIRCULAR
+                                     : LV_LABEL_LONG_MODE_DOTS);
+}
 
-  if (focused && s_focus_scroll_active) {
-    lv_label_set_long_mode(row->text_lbl, LV_LABEL_LONG_MODE_SCROLL_CIRCULAR);
-  } else {
-    lv_label_set_long_mode(row->text_lbl, LV_LABEL_LONG_MODE_DOTS);
-  }
-  fm_vrow_apply_single_line(row);
+static void fm_label_set_if_changed(lv_obj_t *lbl, const char *text) {
+  if (!lbl || !text)
+    return;
+  const char *cur = lv_label_get_text(lbl);
+  if (cur && strcmp(cur, text) == 0)
+    return;
+  lv_label_set_text(lbl, text);
 }
 
 static void fm_virtual_sync_rows(void) {
@@ -569,6 +586,11 @@ static void fm_virtual_sync_rows(void) {
     fm_vrow_t *row   = &s_vrows[r];
     int        logic = s_window_start + r;
     if (logic >= s_logical_count) {
+      if (s_row_logic[r] != -1) {
+        s_row_logic[r] = -1;
+        s_row_focus[r] = false;
+        s_row_scroll[r] = false;
+      }
       lv_obj_add_flag(row->btn, LV_OBJ_FLAG_HIDDEN);
       continue;
     }
@@ -576,15 +598,32 @@ static void fm_virtual_sync_rows(void) {
     const char *name = NULL;
     const char *sym  = NULL;
     if (!fm_logical_item(logic, &name, &sym, NULL)) {
+      if (s_row_logic[r] != -1) {
+        s_row_logic[r] = -1;
+        s_row_focus[r] = false;
+        s_row_scroll[r] = false;
+      }
       lv_obj_add_flag(row->btn, LV_OBJ_FLAG_HIDDEN);
       continue;
     }
 
-    lv_obj_remove_flag(row->btn, LV_OBJ_FLAG_HIDDEN);
-    lv_label_set_text(row->icon_lbl, sym ? sym : "");
-    lv_label_set_text(row->text_lbl, name);
-    fm_vrow_set_focus(row, logic == s_focus_idx);
-    fm_vrow_apply_single_line(row);
+    if (s_row_logic[r] != logic) {
+      lv_obj_remove_flag(row->btn, LV_OBJ_FLAG_HIDDEN);
+      fm_label_set_if_changed(row->icon_lbl, sym ? sym : "");
+      fm_label_set_if_changed(row->text_lbl, name);
+      s_row_logic[r] = logic;
+      /* Force focus style re-application for reused rows. */
+      s_row_focus[r] = !(logic == s_focus_idx);
+      s_row_scroll[r] = false;
+    }
+
+    bool focused = (logic == s_focus_idx);
+    bool scroll = focused && s_focus_scroll_active;
+    if (focused != s_row_focus[r] || scroll != s_row_scroll[r]) {
+      fm_vrow_set_style(row, focused, scroll);
+      s_row_focus[r] = focused;
+      s_row_scroll[r] = scroll;
+    }
   }
 
   if (fm_status_pos_label && lv_obj_is_valid(fm_status_pos_label))
@@ -614,7 +653,7 @@ static void fm_create_vrow(fm_vrow_t *row, lv_obj_t *parent) {
   row->text_lbl = lv_label_create(row->btn);
   lv_label_set_long_mode(row->text_lbl, LV_LABEL_LONG_MODE_DOTS);
   fm_vrow_apply_single_line(row);
-  fm_vrow_set_focus(row, false);
+  fm_vrow_set_style(row, false, false);
 }
 
 static void fm_format_size(char *buf, size_t buf_sz, unsigned long bytes) {
@@ -627,79 +666,71 @@ static void fm_format_size(char *buf, size_t buf_sz, unsigned long bytes) {
     snprintf(buf, buf_sz, "%lu B", bytes);
 }
 
-static void fm_update_status_label(void) {
-  if (fm_status_pos_label && lv_obj_is_valid(fm_status_pos_label)) {
-    if (s_logical_count > 0)
-      lv_label_set_text_fmt(fm_status_pos_label, "%d/%d", s_focus_idx + 1,
-                            s_logical_count);
-    else
-      lv_label_set_text(fm_status_pos_label, "");
-  }
-
-  if (!fm_status_size_label || !lv_obj_is_valid(fm_status_size_label))
-    return;
-
-  const char *name = NULL;
-  const char *sym  = NULL;
-  if (!fm_logical_item(s_focus_idx, &name, &sym, NULL) || !name) {
-    lv_label_set_text(fm_status_size_label, "");
-    return;
-  }
-
-  if (strcmp(name, "Back") == 0 || strcmp(name, "..") == 0 ||
-      strcmp(name, "(open error)") == 0) {
-    lv_label_set_text(fm_status_size_label, "");
-    return;
-  }
+static bool fm_entry_ensure_size(fm_entry_t *e) {
+  if (!e)
+    return false;
+  if (e->flags & FM_ENTRY_FLAG_SIZE_KNOWN)
+    return (e->flags & FM_ENTRY_FLAG_SIZE_VALID) != 0;
+  e->flags |= FM_ENTRY_FLAG_SIZE_KNOWN;
 
   char full[FM_PATH_MAX];
-  if (!fm_build_path(full, sizeof(full), name)) {
-    lv_label_set_text(fm_status_size_label, "");
-    return;
-  }
+  if (!fm_build_path(full, sizeof(full), e->name))
+    return false;
 
 #ifdef TARGET_SIM
   bool is_dir = false;
   bool is_reg = false;
   unsigned long size = 0;
   unsigned long winerr = 0;
-  if (!sim_path_get_info_utf8(full, &is_dir, &is_reg, &size, &winerr)) {
-    platform_log(PLATFORM_LOG_WARN, TAG, "stat failed for %s (winerr=%lu)", full,
-                 winerr);
-    lv_label_set_text(fm_status_size_label, "");
-    return;
-  }
-
-  if (is_dir) {
-    lv_label_set_text(fm_status_size_label, "Folder");
-    return;
-  }
-
-  if (is_reg) {
-    char sz[32];
-    fm_format_size(sz, sizeof(sz), (unsigned long)size);
-    lv_label_set_text(fm_status_size_label, sz);
-    return;
-  }
-
-  lv_label_set_text(fm_status_size_label, "");
-  return;
+  if (!sim_path_get_info_utf8(full, &is_dir, &is_reg, &size, &winerr) ||
+      !is_reg)
+    return false;
+  e->size = (uint32_t)size;
 #else
   struct stat st;
-  if (stat(full, &st) != 0) {
-    lv_label_set_text(fm_status_size_label, "");
-    return;
-  }
-
-  if (S_ISDIR(st.st_mode)) {
-    lv_label_set_text(fm_status_size_label, "Folder");
-    return;
-  }
-
-  char sz[32];
-  fm_format_size(sz, sizeof(sz), (unsigned long)st.st_size);
-  lv_label_set_text(fm_status_size_label, sz);
+  if (stat(full, &st) != 0 || !S_ISREG(st.st_mode))
+    return false;
+  e->size = (st.st_size > 0xFFFFFFFFL) ? 0xFFFFFFFFu : (uint32_t)st.st_size;
 #endif
+  e->flags |= FM_ENTRY_FLAG_SIZE_VALID;
+  return true;
+}
+
+static void fm_update_status_label(void) {
+  if (fm_status_pos_label && lv_obj_is_valid(fm_status_pos_label)) {
+    if (s_last_status_idx != s_focus_idx ||
+        s_last_status_count != s_logical_count) {
+      if (s_logical_count > 0)
+        lv_label_set_text_fmt(fm_status_pos_label, "%d/%d", s_focus_idx + 1,
+                              s_logical_count);
+      else
+        lv_label_set_text(fm_status_pos_label, "");
+      s_last_status_idx = s_focus_idx;
+      s_last_status_count = s_logical_count;
+    }
+  }
+
+  if (!fm_status_size_label || !lv_obj_is_valid(fm_status_size_label))
+    return;
+
+  char text[32] = "";
+  int entry_idx = -1;
+  const char *name = NULL;
+  const char *sym  = NULL;
+  if (fm_logical_item(s_focus_idx, &name, &sym, &entry_idx) &&
+      entry_idx >= 0 && (size_t)entry_idx < s_entry_count) {
+    fm_entry_t *e = &s_entries[entry_idx];
+    if (e->flags & FM_ENTRY_FLAG_DIR) {
+      strlcpy(text, "Folder", sizeof(text));
+    } else if (fm_entry_ensure_size(e)) {
+      fm_format_size(text, sizeof(text), (unsigned long)e->size);
+    }
+  }
+
+  if (strcmp(text, s_last_size_text) != 0) {
+    strlcpy(s_last_size_text, text, sizeof(s_last_size_text));
+    lv_label_set_text(fm_status_size_label, text);
+  }
 }
 
 static void fm_mbox_closed_cb(lv_event_t *e) {
@@ -752,9 +783,9 @@ static bool fm_path_exists(const char *path) {
 #endif
 }
 
-static bool fm_remove_path(const char *path) {
+static bool fm_remove_path(const char *path, int depth) {
   if (!path || path[0] == '\0' || strcmp(path, fm_root()) == 0 ||
-      !fm_has_root_prefix(path))
+      !fm_has_root_prefix(path) || depth > 16)
     return false;
 
 #ifdef TARGET_SIM
@@ -800,7 +831,7 @@ static bool fm_remove_path(const char *path) {
       ok = false;
       break;
     }
-    if (!fm_remove_path(child)) {
+    if (!fm_remove_path(child, depth + 1)) {
       ok = false;
       break;
     }
@@ -823,7 +854,13 @@ static void fm_dialog_close_cb(lv_event_t *e) {
     lv_msgbox_close(fm_open_mbox);
 }
 
-static void fm_menu_cancel_cb(lv_event_t *e) { fm_dialog_close_cb(e); }
+static void fm_menu_cancel_cb(lv_event_t *e) {
+  (void)e;
+  bool prev = fm_refresh_on_mbox_close;
+  fm_refresh_on_mbox_close = false;
+  fm_dialog_close_cb(e);
+  fm_refresh_on_mbox_close = prev;
+} 
 
 static void fm_menu_delete_cb(lv_event_t *e) {
   (void)e;
@@ -851,11 +888,17 @@ static void fm_show_context_menu(const char *fullpath) {
   fm_dialog_show(mbox, focus_btn);
 }
 
-static void fm_delete_cancel_cb(lv_event_t *e) { fm_dialog_close_cb(e); }
+static void fm_delete_cancel_cb(lv_event_t *e) {
+  (void)e;
+  bool prev = fm_refresh_on_mbox_close;
+  fm_refresh_on_mbox_close = false;
+  fm_dialog_close_cb(e);
+  fm_refresh_on_mbox_close = prev;
+}
 
 static void fm_delete_confirm_cb(lv_event_t *e) {
   (void)e;
-  fm_remove_path(fm_delete_path);
+  fm_remove_path(fm_delete_path, 0);
   if (fm_open_mbox)
     lv_msgbox_close(fm_open_mbox);
 }
@@ -883,18 +926,21 @@ static void fm_open_preview(const char *fullpath) {
   bool is_audio = fm_is_playable_audio_filename(selected_name);
   const char *playing_path = preview_audio_session_current_path();
   fm_preview_filter_fn filter = fm_preview_filter_for_name(selected_name);
-  char *shared_names = NULL;
   int shared_count = 0;
   int shared_index = -1;
+  int shared_stride = 0;
 
-  shared_names = fm_build_preview_shared_list(filter, selected_name, &shared_count,
-                                              &shared_index);
+  char *shared_names = fm_take_preview_shared_list(
+      filter, selected_name, &shared_count, &shared_index, &shared_stride);
 
-  /* Temporarily free file manager memory to give preview apps enough heap. */
+  /* Release remaining file manager memory to give preview apps enough heap. */
   if (s_entries) {
     free(s_entries);
     s_entries = NULL;
   }
+  s_entry_cap = 0;
+  s_entry_count = 0;
+  s_logical_count = 0;
 
   if (is_audio && preview_audio_session_is_active() && playing_path &&
       strcmp(playing_path, fullpath) == 0) {
@@ -913,21 +959,28 @@ static void fm_open_preview(const char *fullpath) {
       .shared_names = shared_names,
       .shared_count = shared_count,
       .shared_index = shared_index,
-      .shared_name_stride = FM_NAME_LEN,
+      .shared_name_stride = shared_stride,
   };
 
-  if (preview_open_for_path(fullpath, &args)) {
+  bool opened = preview_open_for_path(fullpath, &args);
+  if (opened) {
+    if (args.shared_names)
+      platform_free((void *)args.shared_names);
     g_ui.current_page = PAGE_FILES;
   } else {
     bool retried_without_music = false;
     if (!is_audio && preview_audio_session_is_active()) {
       preview_audio_stop_session();
       retried_without_music = preview_open_for_path(fullpath, &args);
-      if (retried_without_music)
+      if (retried_without_music) {
+        if (args.shared_names)
+          platform_free((void *)args.shared_names);
         g_ui.current_page = PAGE_FILES;
+      }
     }
     if (!retried_without_music) {
-      platform_free(shared_names);
+      if (args.shared_names)
+        platform_free((void *)args.shared_names);
       /* If preview fails to open, restore file manager memory. */
       fm_create();
     }
@@ -1113,17 +1166,51 @@ void fm_handle_back(void) {
   fm_go_home();
 }
 
-static const char *fm_entry_symbol(const char *name, bool is_dir) {
-  if (is_dir)
+static const char *fm_entry_symbol(fm_entry_t *e) {
+  if (e->flags & FM_ENTRY_FLAG_SYM_KNOWN) {
+    switch (e->sym_kind) {
+    case FM_SYM_DIR:     return LV_SYMBOL_DIRECTORY;
+    case FM_SYM_AUDIO:   return LV_SYMBOL_AUDIO;
+    case FM_SYM_PREVIEW: return LV_SYMBOL_LIST;
+    default:             return LV_SYMBOL_FILE;
+    }
+  }
+
+  e->flags |= FM_ENTRY_FLAG_SYM_KNOWN;
+  if (e->flags & FM_ENTRY_FLAG_DIR) {
+    e->sym_kind = FM_SYM_DIR;
     return LV_SYMBOL_DIRECTORY;
-  if (fm_is_playable_audio_filename(name))
+  }
+  if (fm_is_playable_audio_filename(e->name)) {
+    e->sym_kind = FM_SYM_AUDIO;
     return LV_SYMBOL_AUDIO;
+  }
 
   char full[FM_PATH_MAX];
-  if (fm_build_path(full, sizeof(full), name) && preview_can_open(full))
+  if (fm_build_path(full, sizeof(full), e->name) && preview_can_open(full)) {
+    e->sym_kind = FM_SYM_PREVIEW;
     return LV_SYMBOL_LIST;
-
+  }
+  e->sym_kind = FM_SYM_FILE;
   return LV_SYMBOL_FILE;
+}
+
+static bool fm_entry_reserve(size_t need) {
+  if (need <= s_entry_cap)
+    return true;
+  if (need > FM_MAX_ENTRIES)
+    need = FM_MAX_ENTRIES;
+  size_t cap = s_entry_cap ? s_entry_cap : 16;
+  while (cap < need)
+    cap *= 2;
+  if (cap > FM_MAX_ENTRIES)
+    cap = FM_MAX_ENTRIES;
+  fm_entry_t *p = (fm_entry_t *)realloc(s_entries, cap * sizeof(fm_entry_t));
+  if (!p)
+    return false;
+  s_entries = p;
+  s_entry_cap = cap;
+  return true;
 }
 
 void fm_create(void) {
@@ -1131,7 +1218,8 @@ void fm_create(void) {
     platform_log(PLATFORM_LOG_ERROR, TAG, "UI state not initialized");
     return;
   }
-  platform_log(PLATFORM_LOG_INFO, TAG, "fm_create cwd=%s", fm_cwd[0] ? fm_cwd : "(empty)");
+  platform_log(PLATFORM_LOG_DEBUG, TAG, "fm_create cwd=%s",
+               fm_cwd[0] ? fm_cwd : "(empty)");
 
   /* 1. Close preview first to trigger memory cleanup (like s_playlist and audio stack). */
   if (preview_is_active()) {
@@ -1148,9 +1236,18 @@ void fm_create(void) {
     free(s_entries);
     s_entries = NULL;
   }
+  s_entry_cap = 0;
 
   fm_normalize_cwd();
   s_entry_count = 0;
+  for (int i = 0; i < FM_MAX_VROWS; i++) {
+    s_row_logic[i] = -1;
+    s_row_focus[i] = false;
+    s_row_scroll[i] = false;
+  }
+  s_last_status_idx = -1;
+  s_last_status_count = -1;
+  s_last_size_text[0] = '\0';
 
   lv_display_t *disp = lv_display_get_default();
   if (disp)
@@ -1203,51 +1300,37 @@ void fm_create(void) {
   if (s_show_up)
     s_logical_count++;
 
-  platform_log(PLATFORM_LOG_INFO, TAG, "opening dir: %s", fm_cwd);
+  platform_log(PLATFORM_LOG_DEBUG, TAG, "opening dir: %s", fm_cwd);
   DIR *dir = opendir(fm_cwd);
   if (!dir) {
     platform_log(PLATFORM_LOG_WARN, TAG, "opendir failed: %s", fm_cwd);
     s_open_err = true;
     s_logical_count++;
   } else {
-    size_t want = 0;
     struct dirent *de;
     bool is_dir;
-    while ((de = readdir(dir)) != NULL && want < FM_MAX_ENTRIES) {
-      if (fm_dirent_get_type(de, &is_dir))
-        want++;
-    }
-    platform_log(PLATFORM_LOG_INFO, TAG, "dir entries=%u", (unsigned)want);
-
-    if (want > 0) {
-      size_t alloc_sz = want * sizeof(fm_entry_t);
-      s_entries = malloc(alloc_sz);
-      if (!s_entries) {
-        platform_log(
-            PLATFORM_LOG_ERROR, TAG,
-            "Failed to allocate %u bytes for %u entries (Free Heap: %u, Max Block: %u)",
-            (unsigned)alloc_sz, (unsigned)want, (unsigned)platform_free_heap(),
-            (unsigned)platform_largest_free_block());
-        closedir(dir);
-        return;
-      }
-      rewinddir(dir);
-    }
-
-    size_t n = 0;
-    while (s_entries && (de = readdir(dir)) != NULL && n < want) {
+    while ((de = readdir(dir)) != NULL && s_entry_count < FM_MAX_ENTRIES) {
       if (!fm_dirent_get_type(de, &is_dir))
         continue;
-      strlcpy(s_entries[n].name, de->d_name, FM_NAME_LEN);
-      s_entries[n].is_dir = is_dir;
-      n++;
+      if (!fm_entry_reserve(s_entry_count + 1)) {
+        platform_log(PLATFORM_LOG_ERROR, TAG,
+                     "Failed to allocate entries (Free Heap: %u, Max Block: %u)",
+                     (unsigned)platform_free_heap(),
+                     (unsigned)platform_largest_free_block());
+        break;
+      }
+      fm_entry_t *e = &s_entries[s_entry_count++];
+      strlcpy(e->name, de->d_name, FM_NAME_LEN);
+      e->size = 0;
+      e->flags = is_dir ? FM_ENTRY_FLAG_DIR : 0;
+      e->sym_kind = 0;
     }
     closedir(dir);
-    s_entry_count = n;
-    if (s_entries && n > 0)
-      qsort(s_entries, n, sizeof(s_entries[0]), fm_entry_compare);
-    s_logical_count += (int)n;
-    platform_log(PLATFORM_LOG_INFO, TAG, "loaded entries=%u", (unsigned)n);
+    if (s_entries && s_entry_count > 0)
+      qsort(s_entries, s_entry_count, sizeof(s_entries[0]), fm_entry_compare);
+    s_logical_count += (int)s_entry_count;
+    platform_log(PLATFORM_LOG_DEBUG, TAG, "loaded entries=%u cap=%u",
+                 (unsigned)s_entry_count, (unsigned)s_entry_cap);
   }
 
   if (fm_restore_focus) {

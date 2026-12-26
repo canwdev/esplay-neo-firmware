@@ -25,3 +25,17 @@ CONFIG_LV_BUILD_EXAMPLES=n
 CONFIG_LV_BUILD_DEMOS=n
 CONFIG_LV_FONT_MONTSERRAT_28=y
 CONFIG_LV_USE_BMP=y
+
+# Faster -O2 code generation (launcher partition is 2 MB, ample headroom).
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+
+# 8 MB PSRAM on ESPlay Micro. USE_CAPS_ALLOC keeps normal malloc() in internal
+# RAM; large audio/media buffers are placed in PSRAM explicitly via heap_caps.
+# IGNORE_NOTFOUND keeps booting if the PSRAM chip is absent/unrecognized.
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_QUAD=y
+CONFIG_SPIRAM_TYPE_AUTO=y
+CONFIG_SPIRAM_SPEED_40M=y
+CONFIG_SPIRAM_USE_CAPS_ALLOC=y
+CONFIG_SPIRAM_IGNORE_NOTFOUND=y
+CONFIG_SPIRAM_MEMTEST=y

@@ -39,6 +39,7 @@ typedef struct {
   int      last_track_index;
   int      last_track_count;
   char     last_tech_text[128];
+  char     last_lrc_text[512];
 } audio_ui_t;
 
 /* Snapshot of playback state passed to audio_ui_update. */
@@ -69,8 +70,14 @@ bool audio_ui_build(audio_ui_t *ui, lv_obj_t *screen,
                     const char *title, const char *artist,
                     play_mode_t play_mode, const char *eq_name);
 
-/** Refresh all dynamic widgets.  Pass @a force to skip the 250 ms throttle. */
+/** Refresh all dynamic widgets (throttling is handled by the caller). */
 void audio_ui_update(audio_ui_t *ui, bool force, const audio_ui_snap_t *snap);
+
+/** Reset per-track dedup caches after switching tracks. */
+void audio_ui_reset_track(audio_ui_t *ui);
+
+/** Update only the volume label if it changed. */
+void audio_ui_set_volume(audio_ui_t *ui, uint8_t volume);
 
 /** Detach chrome and null-out all widget pointers. */
 void audio_ui_close(audio_ui_t *ui);

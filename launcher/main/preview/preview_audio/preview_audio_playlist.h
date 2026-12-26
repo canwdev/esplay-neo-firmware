@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 #define AUDIO_PLAYLIST_MAX 512
-#define AUDIO_PATH_MAX     256
+#define AUDIO_PATH_MAX     512
 
 typedef enum {
   PLAY_MODE_LIST_LOOP = 0, /* wrap around at end of list  (default) */
@@ -18,12 +18,15 @@ typedef enum {
 
 typedef struct {
   char **items;
+  char *owned_names;
+  int    shared_stride;
   int    count;
   int    current_index;
   char   cwd[AUDIO_PATH_MAX];
   bool   from_shared;
-  int    shuffle_order[AUDIO_PLAYLIST_MAX];
+  uint16_t shuffle_order[AUDIO_PLAYLIST_MAX];
   int    shuffle_pos;
+  bool   shuffle_inited;
 } audio_playlist_t;
 
 #ifdef __cplusplus

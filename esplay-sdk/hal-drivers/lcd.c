@@ -84,7 +84,8 @@ void lcd_init(esp_lcd_panel_handle_t *panel) {
       .sclk_io_num = 18,
       .quadwp_io_num = -1,
       .quadhd_io_num = -1,
-      .max_transfer_sz = LCD_WIDTH * LCD_HEIGHT * sizeof(uint16_t),
+      /* LVGL uses two partial buffers of 1/10 screen pixels each. */
+      .max_transfer_sz = (LCD_WIDTH * LCD_HEIGHT / 10) * sizeof(uint16_t) + 64,
   };
   ESP_ERROR_CHECK(spi_bus_initialize(LCD_HOST, &buscfg, SPI_DMA_CH_AUTO));
 

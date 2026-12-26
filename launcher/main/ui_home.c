@@ -30,6 +30,11 @@ static home_tile_t s_last_home_tile = HOME_TILE_FILES;
 static lv_obj_t *s_tiles_viewport;
 static lv_obj_t *s_tiles_row;
 static bool s_home_rebuilding;
+static bool s_layout_cached;
+static lv_coord_t s_viewport_w;
+static lv_coord_t s_row_w;
+static lv_coord_t s_tile_x[3];
+static lv_coord_t s_tile_w[3];
 static void home_row_set_x(void *obj, int32_t value);
 
 static const char *home_tile_title(home_tile_t tile) {
@@ -38,6 +43,10 @@ static const char *home_tile_title(home_tile_t tile) {
   if (tile == HOME_TILE_SETTINGS)
     return "Settings";
   return "File Manager";
+}
+
+static home_tile_t home_tile_from_obj(lv_obj_t *obj) {
+  return (home_tile_t)(intptr_t)lv_obj_get_user_data(obj);
 }
 
 static lv_obj_t *home_button_for_tile(home_tile_t tile) {
@@ -54,6 +63,7 @@ static void home_detach_ui(void) {
 
   s_tiles_viewport = NULL;
   s_tiles_row = NULL;
+  s_layout_cached = false;
   g_ui.home_btn_files = NULL;
   g_ui.home_btn_music = NULL;
   g_ui.home_btn_settings = NULL;
@@ -71,17 +81,12 @@ static void home_row_set_x(void *obj, int32_t value) {
 }
 
 static void home_position_tiles(lv_obj_t *focused, bool animate) {
-  if (!s_tiles_viewport || !s_tiles_row || !lv_obj_is_valid(s_tiles_viewport) ||
-      !lv_obj_is_valid(s_tiles_row))
+  if (!s_tiles_viewport || !s_tiles_row || !s_layout_cached ||
+      !lv_obj_is_valid(s_tiles_viewport) || !lv_obj_is_valid(s_tiles_row))
     return;
 
-  lv_obj_update_layout(s_tiles_viewport);
-  lv_obj_update_layout(s_tiles_row);
-
-  lv_coord_t viewport_w = lv_obj_get_content_width(s_tiles_viewport);
-  if (viewport_w <= 0)
-    viewport_w = lv_obj_get_width(s_tiles_viewport);
-  lv_coord_t row_w = lv_obj_get_width(s_tiles_row);
+  lv_coord_t viewport_w = s_viewport_w;
+  lv_coord_t row_w = s_row_w;
   if (viewport_w <= 0 || row_w <= 0)
     return;
 
@@ -89,8 +94,9 @@ static void home_position_tiles(lv_obj_t *focused, bool animate) {
   if (row_w <= viewport_w) {
     target_x = (viewport_w - row_w) / 2;
   } else if (focused && lv_obj_is_valid(focused)) {
-    lv_coord_t obj_x = lv_obj_get_x(focused);
-    lv_coord_t obj_w = lv_obj_get_width(focused);
+    home_tile_t tile = home_tile_from_obj(focused);
+    lv_coord_t obj_x = (tile < 3) ? s_tile_x[tile] : lv_obj_get_x(focused);
+    lv_coord_t obj_w = (tile < 3) ? s_tile_w[tile] : lv_obj_get_width(focused);
     target_x = viewport_w / 2 - (obj_x + obj_w / 2);
     lv_coord_t min_x = viewport_w - row_w;
     if (target_x > 0)
@@ -100,10 +106,12 @@ static void home_position_tiles(lv_obj_t *focused, bool animate) {
   }
 
   if (!animate || lv_obj_get_x(s_tiles_row) == target_x) {
+    lv_anim_del(s_tiles_row, home_row_set_x);
     lv_obj_set_x(s_tiles_row, target_x);
     return;
   }
 
+  lv_anim_del(s_tiles_row, home_row_set_x);
   lv_anim_t a;
   lv_anim_init(&a);
   lv_anim_set_var(&a, s_tiles_row);
@@ -117,12 +125,11 @@ static void home_update_selected_label(lv_obj_t *obj) {
   if (s_home_rebuilding || !g_ui.menu_selected_label ||
       !lv_obj_is_valid(g_ui.menu_selected_label))
     return;
-  if (obj == g_ui.home_btn_files)
-    lv_label_set_text(g_ui.menu_selected_label, home_tile_title(HOME_TILE_FILES));
-  else if (obj == g_ui.home_btn_music)
-    lv_label_set_text(g_ui.menu_selected_label, home_tile_title(HOME_TILE_MUSIC));
-  else if (obj == g_ui.home_btn_settings)
-    lv_label_set_text(g_ui.menu_selected_label, home_tile_title(HOME_TILE_SETTINGS));
+  const char *title = home_tile_title(home_tile_from_obj(obj));
+  const char *cur = lv_label_get_text(g_ui.menu_selected_label);
+  if (cur && strcmp(cur, title) == 0)
+    return;
+  lv_label_set_text(g_ui.menu_selected_label, title);
 }
 
 static void btn_event_handler(lv_event_t *e) {
@@ -142,29 +149,27 @@ static void btn_event_handler(lv_event_t *e) {
   }
 
   if (code == LV_EVENT_FOCUSED) {
-    if (obj == g_ui.home_btn_files)
-      s_last_home_tile = HOME_TILE_FILES;
-    else if (obj == g_ui.home_btn_music)
-      s_last_home_tile = HOME_TILE_MUSIC;
-    else if (obj == g_ui.home_btn_settings)
-      s_last_home_tile = HOME_TILE_SETTINGS;
+    home_tile_t tile = home_tile_from_obj(obj);
+    if (tile >= HOME_TILE_FILES && tile <= HOME_TILE_SETTINGS)
+      s_last_home_tile = tile;
     else
       platform_log(PLATFORM_LOG_WARN, TAG, "Unknown button focused");
     home_update_selected_label(obj);
     home_position_tiles(obj, true);
   } else if (code == LV_EVENT_CLICKED) {
-    if (obj == g_ui.home_btn_files) {
+    home_tile_t tile = home_tile_from_obj(obj);
+    if (tile == HOME_TILE_FILES) {
       home_prepare_leave(HOME_TILE_FILES);
       platform_log(PLATFORM_LOG_INFO, TAG, "enter Files");
       fm_reset_cwd();
       fm_create();
-    } else if (obj == g_ui.home_btn_music) {
+    } else if (tile == HOME_TILE_MUSIC) {
       home_prepare_leave(HOME_TILE_MUSIC);
       if (preview_audio_restore_foreground(g_ui.screen, g_ui.input_group)) {
         platform_log(PLATFORM_LOG_INFO, TAG, "restore Music");
         g_ui.current_page = PAGE_FILES;
       }
-    } else if (obj == g_ui.home_btn_settings) {
+    } else if (tile == HOME_TILE_SETTINGS) {
       home_prepare_leave(HOME_TILE_SETTINGS);
       platform_log(PLATFORM_LOG_INFO, TAG, "enter Settings");
       ui_settings_create();
@@ -172,13 +177,15 @@ static void btn_event_handler(lv_event_t *e) {
   }
 }
 
-static lv_obj_t *create_home_tile(lv_obj_t *parent, const char *symbol) {
+static lv_obj_t *create_home_tile(lv_obj_t *parent, const char *symbol,
+                                  home_tile_t tile) {
   lv_obj_t *btn = lv_btn_create(parent);
   if (!btn)
     return NULL;
 
   ui_theme_style_list_btn(btn);
   lv_obj_set_size(btn, HOME_TILE_W, HOME_TILE_H);
+  lv_obj_set_user_data(btn, (void *)(intptr_t)tile);
   lv_obj_add_event_cb(btn, btn_event_handler, LV_EVENT_ALL, NULL);
 
   lv_obj_t *sym = lv_label_create(btn);
@@ -244,11 +251,14 @@ void ui_home_create(void) {
   lv_obj_set_style_border_width(s_tiles_row, 0, 0);
   lv_obj_align(s_tiles_row, LV_ALIGN_LEFT_MID, 0, 0);
 
-  g_ui.home_btn_files = create_home_tile(s_tiles_row, LV_SYMBOL_SD_CARD);
+  g_ui.home_btn_files = create_home_tile(s_tiles_row, LV_SYMBOL_SD_CARD,
+                                         HOME_TILE_FILES);
   g_ui.home_btn_music = NULL;
   if (preview_audio_session_is_active())
-    g_ui.home_btn_music = create_home_tile(s_tiles_row, LV_SYMBOL_AUDIO);
-  g_ui.home_btn_settings = create_home_tile(s_tiles_row, LV_SYMBOL_SETTINGS);
+    g_ui.home_btn_music = create_home_tile(s_tiles_row, LV_SYMBOL_AUDIO,
+                                           HOME_TILE_MUSIC);
+  g_ui.home_btn_settings = create_home_tile(s_tiles_row, LV_SYMBOL_SETTINGS,
+                                            HOME_TILE_SETTINGS);
 
   if (g_ui.home_btn_files)
     lv_group_add_obj(g_ui.input_group, g_ui.home_btn_files);
@@ -256,6 +266,19 @@ void ui_home_create(void) {
     lv_group_add_obj(g_ui.input_group, g_ui.home_btn_music);
   if (g_ui.home_btn_settings)
     lv_group_add_obj(g_ui.input_group, g_ui.home_btn_settings);
+
+  lv_obj_update_layout(s_tiles_viewport);
+  lv_obj_update_layout(s_tiles_row);
+  s_viewport_w = lv_obj_get_content_width(s_tiles_viewport);
+  if (s_viewport_w <= 0)
+    s_viewport_w = lv_obj_get_width(s_tiles_viewport);
+  s_row_w = lv_obj_get_width(s_tiles_row);
+  for (int i = 0; i < 3; i++) {
+    lv_obj_t *btn = home_button_for_tile((home_tile_t)i);
+    s_tile_x[i] = btn ? lv_obj_get_x(btn) : 0;
+    s_tile_w[i] = btn ? lv_obj_get_width(btn) : 0;
+  }
+  s_layout_cached = true;
 
   lv_obj_t *focus_btn = home_button_for_tile(s_last_home_tile);
   if (!focus_btn)

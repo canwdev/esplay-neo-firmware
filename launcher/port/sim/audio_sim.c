@@ -250,6 +250,7 @@ static bool audio_open_output_if_needed(void) {
 }
 
 static bool audio_stream_setup(uint32_t sample_rate_hz) {
+  eq_set_sample_rate(sample_rate_hz);
   if (sample_rate_hz < 8000 || sample_rate_hz > 96000) {
     platform_log(PLATFORM_LOG_WARN, TAG, "unsupported sample rate: %lu",
                  (unsigned long)sample_rate_hz);

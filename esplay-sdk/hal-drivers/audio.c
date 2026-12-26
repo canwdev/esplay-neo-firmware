@@ -2,6 +2,7 @@
 #include "eq.h"
 #include "driver/gpio.h"
 #include "driver/i2s_std.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -20,9 +21,8 @@
 
 static const char *TAG = "audio";
 
-#define AUDIO_TASK_STACK_WORDS   32768
-#define AUDIO_TASK_CREATE_RETRY   12
-#define AUDIO_TASK_CREATE_WAIT_MS 20
+#define AUDIO_TASK_STACK_BYTES   28672
+#define AUDIO_TASK_PRIORITY      5
 
 #if CONFIG_AUDIO_AMP_GPIO >= 0
 static void amp_gpio_configure(void) {
@@ -52,13 +52,23 @@ static volatile bool s_stop_requested;
 static volatile bool s_playing;
 static volatile bool s_paused;
 static volatile uint8_t s_volume = 50;
+static volatile uint32_t s_gain_q15 = 8192;
 static volatile int32_t s_seek_delta_sec;
 static volatile bool s_seek_pending;
-static TaskHandle_t s_play_task;
-static SemaphoreHandle_t s_play_task_exited_sem;
+static volatile uint32_t s_play_gen;
+static uint32_t s_active_gen;
+static TaskHandle_t s_audio_task;
+static SemaphoreHandle_t s_req_mutex;
+static char *s_pending_path;
+static uint32_t s_pending_gen;
+
+static bool audio_should_abort(void) {
+  return s_stop_requested || s_play_gen != s_active_gen;
+}
 
 static int16_t s_stereo_expand[MINIMP3_MAX_SAMPLES_PER_FRAME * 2];
-static int16_t s_silence_buf[512];
+static int16_t s_silence_buf[2048];
+static uint8_t s_wav_raw[4096];
 static mp3dec_t *s_mp3_dec;
 static uint8_t *s_mp3_buf;
 
@@ -102,21 +112,12 @@ static uint32_t read_u32_le(const uint8_t *p) {
 #define WAV_SUBFORMAT_PCM_LE32 0x00000001u
 #define WAV_SUBFORMAT_IEEE_FLOAT_LE32 0x00000003u
 
-static int16_t apply_volume_i16(int16_t sample) {
-  int32_t v = (int32_t)s_volume;
-  if (v <= 0)
+static inline int16_t apply_volume_gain(int16_t sample, uint32_t gain) {
+  if (gain == 0)
     return 0;
-  if (v >= 100)
+  if (gain >= 32768u)
     return sample;
-
-  /* Non-linear volume curve: gain = (pct / 100)^2
-   * This matches human loudness perception — low values are much quieter,
-   * giving finer control in the quiet-to-medium range. */
-  float gain = (float)v / 100.0f;
-  gain = gain * gain;
-  float fs = (float)sample * gain;
-  int32_t scaled = (int32_t)(fs >= 0.0f ? fs + 0.5f : fs - 0.5f);
-
+  int32_t scaled = ((int32_t)sample * (int32_t)gain + 16384) >> 15;
   if (scaled > 32767)
     scaled = 32767;
   else if (scaled < -32768)
@@ -124,14 +125,26 @@ static int16_t apply_volume_i16(int16_t sample) {
   return (int16_t)scaled;
 }
 
-static int16_t float_sample_to_i16(float x) {
-  if (!isfinite(x))
-    x = 0.f;
-  if (x > 1.0f)
-    x = 1.0f;
-  else if (x < -1.0f)
-    x = -1.0f;
-  return apply_volume_i16((int16_t)(x * 32767.0f));
+static void audio_update_gain(uint8_t pct) {
+  if (pct > 100)
+    pct = 100;
+  s_volume = pct;
+  if (pct == 100)
+    s_gain_q15 = 32768u;
+  else
+    s_gain_q15 = ((uint32_t)pct * (uint32_t)pct * 32768u) / 10000u;
+}
+
+static int16_t float_sample_to_i16(float x, uint32_t gain) {
+  if (!(x >= -1.0f && x <= 1.0f)) {
+    if (x > 1.0f)
+      x = 1.0f;
+    else if (x < -1.0f)
+      x = -1.0f;
+    else
+      x = 0.0f;
+  }
+  return apply_volume_gain((int16_t)(x * 32767.0f), gain);
 }
 
 static bool path_has_ext(const char *path, const char *ext) {
@@ -159,8 +172,12 @@ static esp_err_t i2s_setup(uint32_t sample_rate_hz) {
   }
   ESP_LOGI(TAG, "I2S setup sample rate=%" PRIu32, sample_rate_hz);
 
-  if (s_tx_chan && s_sample_rate == sample_rate_hz)
+  if (s_tx_chan && s_sample_rate == sample_rate_hz) {
+    eq_set_sample_rate(sample_rate_hz);
     return ESP_OK;
+  }
+
+  eq_set_sample_rate(sample_rate_hz);
 
   i2s_teardown();
   s_sample_rate = sample_rate_hz;
@@ -225,14 +242,17 @@ static esp_err_t i2s_write_pcm(const int16_t *samples, size_t sample_count) {
   size_t bytes = sample_count * sizeof(int16_t);
   size_t written_total = 0;
 
-  while (written_total < bytes && !s_stop_requested) {
+  while (written_total < bytes && !audio_should_abort()) {
     if (audio_wait_while_paused())
       return ESP_OK;
 
     size_t nwritten = 0;
     esp_err_t err =
+        /* i2s_channel_write() takes milliseconds and converts to ticks
+         * internally; passing pdMS_TO_TICKS() here double-converts and makes
+         * the timeout far too short (~10 ms at 100 Hz), starving startup DMA. */
         i2s_channel_write(s_tx_chan, ptr + written_total, bytes - written_total,
-                          &nwritten, pdMS_TO_TICKS(500));
+                          &nwritten, 100);
     if (err != ESP_OK)
       return err;
     if (nwritten == 0)
@@ -246,12 +266,13 @@ static esp_err_t i2s_write_pcm(const int16_t *samples, size_t sample_count) {
 static esp_err_t i2s_write_stereo_from_mono(const int16_t *mono, size_t frames) {
   if (frames > MINIMP3_MAX_SAMPLES_PER_FRAME)
     frames = MINIMP3_MAX_SAMPLES_PER_FRAME;
+  uint32_t gain = s_gain_q15;
 
   /* Expand mono → stereo in REVERSE order so that in-place use
    * (mono == s_stereo_expand) does not overwrite unread source samples.
    * Forward order: writing s_stereo_expand[2i+1] clobbers mono[i+1]. */
   for (size_t i = frames; i > 0; i--) {
-    int16_t s = apply_volume_i16(mono[i - 1]);
+    int16_t s = apply_volume_gain(mono[i - 1], gain);
     s_stereo_expand[(i - 1) * 2]     = s;
     s_stereo_expand[(i - 1) * 2 + 1] = s;
   }
@@ -263,26 +284,27 @@ static esp_err_t i2s_write_stereo_from_mono(const int16_t *mono, size_t frames) 
 static esp_err_t i2s_write_stereo_interleaved(int16_t *stereo, size_t samples) {
   if (samples > MINIMP3_MAX_SAMPLES_PER_FRAME * 2)
     samples = MINIMP3_MAX_SAMPLES_PER_FRAME * 2;
+  uint32_t gain = s_gain_q15;
 
   for (size_t i = 0; i < samples; i++)
-    stereo[i] = apply_volume_i16(stereo[i]);
+    stereo[i] = apply_volume_gain(stereo[i], gain);
 
   eq_process_block(stereo, samples);
   return i2s_write_pcm(stereo, samples);
 }
 
 static bool audio_wait_while_paused(void) {
-  if (!s_paused || s_stop_requested)
+  if (!s_paused || audio_should_abort())
     return s_seek_pending;
 
-  while (s_paused && !s_stop_requested) {
+  while (s_paused && !audio_should_abort()) {
     if (s_seek_pending)
       return true;
     /* Keep I2S fed with silence so headphone path doesn't buzz on pause. */
     if (s_tx_chan && s_i2s_enabled) {
       size_t nwritten = 0;
       i2s_channel_write(s_tx_chan, s_silence_buf, sizeof(s_silence_buf),
-                        &nwritten, pdMS_TO_TICKS(10));
+                        &nwritten, 10);
     }
     vTaskDelay(pdMS_TO_TICKS(10));
   }
@@ -420,22 +442,23 @@ static esp_err_t stream_wav_body(FILE *f, const wav_pcm_info_t *info) {
     return ESP_FAIL;
 
   uint32_t remaining = info->data_size - s_wav_position_bytes;
-  /* Bigger read chunk reduces SD/FAT read jitter on WAV playback. */
-  uint8_t raw[4096];
+  /* Shared buffer keeps 4 KiB off the audio task stack. */
+  uint8_t *raw = s_wav_raw;
   const size_t frame_bytes = wav_frame_bytes(info);
 
-  while (remaining > 0 && !s_stop_requested) {
+  while (remaining > 0 && !audio_should_abort()) {
     if (audio_wait_while_paused()) {
       if (s_seek_pending) {
         int32_t delta = s_seek_delta_sec;
         s_seek_pending = false;
+        s_seek_delta_sec = 0;
         wav_apply_seek(f, info, delta);
         remaining = info->data_size - s_wav_position_bytes;
       }
       continue;
     }
 
-    size_t want = remaining > sizeof(raw) ? sizeof(raw) : remaining;
+    size_t want = remaining > sizeof(s_wav_raw) ? sizeof(s_wav_raw) : remaining;
     size_t rd = fread(raw, 1, want, f);
     if (rd == 0)
       break;
@@ -444,25 +467,26 @@ static esp_err_t stream_wav_body(FILE *f, const wav_pcm_info_t *info) {
 
     if (info->is_ieee_float) {
       size_t frames = rd / frame_bytes;
+      uint32_t gain = s_gain_q15;
       if (info->num_channels == 1) {
         for (size_t i = 0; i < frames; i++) {
           float fp;
           memcpy(&fp, raw + i * sizeof(float), sizeof(float));
-          int16_t s = float_sample_to_i16(fp);
+          int16_t s = float_sample_to_i16(fp, gain);
           s_stereo_expand[i * 2] = s;
           s_stereo_expand[i * 2 + 1] = s;
         }
-        err = i2s_write_pcm(s_stereo_expand, frames * 2);
       } else {
         for (size_t i = 0; i < frames; i++) {
           float fl, fr;
           memcpy(&fl, raw + i * 8, sizeof(float));
           memcpy(&fr, raw + i * 8 + sizeof(float), sizeof(float));
-          s_stereo_expand[i * 2] = float_sample_to_i16(fl);
-          s_stereo_expand[i * 2 + 1] = float_sample_to_i16(fr);
+          s_stereo_expand[i * 2] = float_sample_to_i16(fl, gain);
+          s_stereo_expand[i * 2 + 1] = float_sample_to_i16(fr, gain);
         }
-        err = i2s_write_pcm(s_stereo_expand, frames * 2);
       }
+      eq_process_block(s_stereo_expand, frames * 2);
+      err = i2s_write_pcm(s_stereo_expand, frames * 2);
     } else if (info->num_channels == 1) {
       err = i2s_write_stereo_from_mono((const int16_t *)raw, rd / 2);
     } else {
@@ -498,7 +522,7 @@ static esp_err_t mp3_skip_to_ms(FILE *f, mp3dec_t *dec, uint32_t target_ms,
   mp3dec_init(dec);
 
   mp3dec_frame_info_t info;
-  while (!s_stop_requested && s_position_ms < target_ms) {
+  while (!audio_should_abort() && s_position_ms < target_ms) {
     if (*buf_len < buf_sz / 2) {
       size_t n = fread(buf + *buf_len, 1, buf_sz - *buf_len, f);
       if (n == 0)
@@ -606,11 +630,13 @@ static esp_err_t mp3_fast_seek(FILE *f, mp3dec_t *dec, uint32_t target_ms,
 }
 
 #define MP3_IO_BUF_SZ 16384
+#define MP3_LOW_WATER (MP3_IO_BUF_SZ / 2)
 
 static esp_err_t stream_mp3_body(FILE *f, long file_size) {
   mp3dec_init(s_mp3_dec);
 
-  size_t   buf_len         = 0;
+  size_t   rd              = 0;
+  size_t   fill            = 0;
   uint64_t decoded_samples = 0;
   bool     rate_set        = false;
   bool     got_audio_frame = false;
@@ -619,12 +645,13 @@ static esp_err_t stream_mp3_body(FILE *f, long file_size) {
   if (fseek(f, 0, SEEK_SET) != 0)
     return ESP_FAIL;
 
-  while (!s_stop_requested) {
+  while (!audio_should_abort()) {
     /* ---- pause / seek ---- */
     if (audio_wait_while_paused()) {
       if (s_seek_pending) {
         int32_t delta  = s_seek_delta_sec;
         s_seek_pending = false;
+        s_seek_delta_sec = 0;
         int64_t target = (int64_t)s_position_ms + (int64_t)delta * 1000;
         if (target < 0)
           target = 0;
@@ -637,19 +664,24 @@ static esp_err_t stream_mp3_body(FILE *f, long file_size) {
         amp_disable();
         i2s_teardown();
 
-        if (mp3_fast_seek(f, s_mp3_dec, (uint32_t)target, file_size, buf_len,
-                          &buf_len, &decoded_samples) != ESP_OK)
+        size_t unread = fill - rd;
+        size_t skip_len = 0;
+        if (mp3_fast_seek(f, s_mp3_dec, (uint32_t)target, file_size, unread,
+                          &skip_len, &decoded_samples) != ESP_OK) {
           mp3_skip_to_ms(f, s_mp3_dec, (uint32_t)target, s_mp3_buf,
-                         MP3_IO_BUF_SZ, &buf_len, &decoded_samples);
+                         MP3_IO_BUF_SZ, &skip_len, &decoded_samples);
+        }
+        rd = 0;
+        fill = skip_len;
 
         /* Restart I2S with a fresh DMA ring buffer.  Pre-fill it with silence
          * so the amp comes up cleanly with no pop or audio-position artifact. */
-        if (s_sample_rate > 0 && !s_stop_requested) {
+        if (s_sample_rate > 0 && !audio_should_abort()) {
           i2s_setup(s_sample_rate);
-          for (int sj = 0; sj < 4 && s_tx_chan && !s_stop_requested; sj++) {
+          for (int sj = 0; sj < 4 && s_tx_chan && !audio_should_abort(); sj++) {
             size_t nw = 0;
             i2s_channel_write(s_tx_chan, s_silence_buf, sizeof(s_silence_buf),
-                              &nw, pdMS_TO_TICKS(50));
+                              &nw, 50);
           }
         }
         amp_enable();
@@ -657,43 +689,46 @@ static esp_err_t stream_mp3_body(FILE *f, long file_size) {
       continue;
     }
 
-    /* ---- incremental IO refill ----
-     * Called every iteration so each fread only covers the bytes consumed by
-     * the previous frame (~430 B for 128 kbps).  The FatFS sector cache
-     * services these tiny reads in < 1 ms, eliminating the 10–50 ms one-shot
-     * fread that previously stalled the loop while the DMA drained. */
-    if (!eof_reached && buf_len < MP3_IO_BUF_SZ) {
-      size_t n = fread(s_mp3_buf + buf_len, 1, MP3_IO_BUF_SZ - buf_len, f);
-      if (n == 0)
-        eof_reached = true;
-      else
-        buf_len += n;
-    }
-    if (buf_len == 0)
-      break;
-
-    /* ---- decode ONE frame ---- */
-    mp3dec_frame_info_t info;
-    int samples = mp3dec_decode_frame(s_mp3_dec, s_mp3_buf, (int)buf_len,
-                                      s_stereo_expand, &info);
-
-    if (info.frame_bytes <= 0) {
-      /* No valid frame header in current data. */
-      if (buf_len >= 1024) {
-        /* Skip one byte (sync recovery for corrupt / non-MP3 data). */
-        memmove(s_mp3_buf, s_mp3_buf + 1, buf_len - 1);
-        buf_len -= 1;
-      } else if (eof_reached) {
-        break; /* nothing left to decode */
+    /* ---- low-water batch refill (no per-frame memmove) ---- */
+    if (!eof_reached && (fill - rd) < MP3_LOW_WATER) {
+      if (rd > 0) {
+        size_t unread = fill - rd;
+        if (unread > 0)
+          memmove(s_mp3_buf, s_mp3_buf + rd, unread);
+        fill = unread;
+        rd = 0;
       }
-      /* else: need more data – loop back to fread */
+      if (fill < MP3_IO_BUF_SZ) {
+        size_t n = fread(s_mp3_buf + fill, 1, MP3_IO_BUF_SZ - fill, f);
+        if (n == 0)
+          eof_reached = true;
+        else
+          fill += n;
+      }
+    }
+    if (rd >= fill) {
+      if (eof_reached)
+        break;
       continue;
     }
 
-    /* Shift the consumed frame bytes out of the front of the buffer. */
-    memmove(s_mp3_buf, s_mp3_buf + info.frame_bytes,
-            buf_len - (size_t)info.frame_bytes);
-    buf_len -= (size_t)info.frame_bytes;
+    /* ---- decode ONE frame ---- */
+    mp3dec_frame_info_t info;
+    int samples = mp3dec_decode_frame(s_mp3_dec, s_mp3_buf + rd,
+                                      (int)(fill - rd), s_stereo_expand,
+                                      &info);
+
+    if (info.frame_bytes <= 0) {
+      /* No valid frame header in current data. */
+      if ((fill - rd) >= 1024) {
+        rd += 1; /* Skip one byte (sync recovery for corrupt data). */
+      } else if (eof_reached) {
+        break; /* nothing left to decode */
+      }
+      continue;
+    }
+
+    rd += (size_t)info.frame_bytes;
 
     if (!mp3_frame_info_valid(&info, samples))
       continue;
@@ -710,7 +745,7 @@ static esp_err_t stream_mp3_body(FILE *f, long file_size) {
     /* ---- I2S setup on first valid frame ---- */
     if (!rate_set) {
       esp_err_t err = i2s_setup((uint32_t)info.hz);
-      ESP_LOGI(TAG, "i2s_setup hz=%d result=%s", info.hz, esp_err_to_name(err));
+      ESP_LOGD(TAG, "i2s_setup hz=%d result=%s", info.hz, esp_err_to_name(err));
       if (err != ESP_OK)
         return err;
       s_sample_rate = (uint32_t)info.hz;
@@ -809,102 +844,132 @@ static esp_err_t play_mp3_file(FILE *f) {
   return ESP_OK;
 }
 
-static void play_task(void *arg) {
-  char *path = (char *)arg;
-  s_playing = true;
-  s_stop_requested = false;
-  s_paused = false;
-  s_position_ms = 0;
-  s_duration_ms = 0;
+static uint8_t *audio_alloc_mp3_buf(void) {
+#if CONFIG_SPIRAM
+  void *p = heap_caps_malloc(MP3_IO_BUF_SZ, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (p)
+    return (uint8_t *)p;
+#endif
+  return (uint8_t *)malloc(MP3_IO_BUF_SZ);
+}
 
-  ESP_LOGI(TAG, "play_task START path=%s playing=%d", path, (int)s_playing);
+static void *audio_alloc_mp3_dec(void) {
+#if CONFIG_SPIRAM
+  void *p = heap_caps_malloc(sizeof(mp3dec_t),
+                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (p) {
+    memset(p, 0, sizeof(mp3dec_t));
+    return p;
+  }
+#endif
+  return calloc(1, sizeof(mp3dec_t));
+}
 
-  FILE *f = fopen(path, "rb");
-  if (!f) {
-    ESP_LOGE(TAG, "play_task fopen failed: %s errno=%d", path, errno);
+static char *audio_take_pending(uint32_t *out_gen) {
+  char *path = NULL;
+  if (!s_req_mutex)
+    return NULL;
+  xSemaphoreTake(s_req_mutex, portMAX_DELAY);
+  if (s_pending_path) {
+    path = s_pending_path;
+    s_pending_path = NULL;
+    *out_gen = s_pending_gen;
+  }
+  xSemaphoreGive(s_req_mutex);
+  return path;
+}
+
+static void audio_task_main(void *arg) {
+  (void)arg;
+  for (;;) {
+    uint32_t gen = 0;
+    char *path = audio_take_pending(&gen);
+    if (!path) {
+      ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
+      continue;
+    }
+
+    s_active_gen = gen;
+    s_stop_requested = false;
+    s_playing = true;
+    s_paused = false;
+    s_position_ms = 0;
+    s_duration_ms = 0;
+    s_seek_pending = false;
+    s_seek_delta_sec = 0;
+
+    ESP_LOGD(TAG, "start path=%s", path);
+    FILE *f = fopen(path, "rb");
+    bool is_mp3 = path_is_mp3(path);
+    if (!f) {
+      ESP_LOGE(TAG, "fopen failed: %s errno=%d", path, errno);
+      free(path);
+      amp_disable();
+      i2s_teardown();
+      s_playing = false;
+      s_paused = false;
+      continue;
+    }
     free(path);
-    goto done;
-  }
 
-  bool is_mp3 = path_is_mp3(path);
-  free(path);
+    if (is_mp3 && (!s_mp3_dec || !s_mp3_buf)) {
+      ESP_LOGE(TAG, "MP3 buffers not initialized");
+      fclose(f);
+      amp_disable();
+      i2s_teardown();
+      s_playing = false;
+      s_paused = false;
+      continue;
+    }
 
-  ESP_LOGI(TAG, "play_task before decode: is_mp3=%d s_stop=%d", is_mp3, (int)s_stop_requested);
-
-  if (is_mp3 && (!s_mp3_dec || !s_mp3_buf)) {
-    ESP_LOGE(TAG, "MP3 buffers not initialized");
+    esp_err_t err = is_mp3 ? play_mp3_file(f) : play_wav_file(f);
+    if (err == ESP_ERR_NOT_SUPPORTED)
+      ESP_LOGE(TAG, "Unsupported audio format");
+    else if (err != ESP_OK && !audio_should_abort())
+      ESP_LOGE(TAG, "Playback failed: %s", esp_err_to_name(err));
     fclose(f);
-    goto done;
+
+    amp_disable();
+    i2s_teardown();
+    s_playing = false;
+    s_paused = false;
   }
-
-  esp_err_t err = ESP_ERR_NOT_SUPPORTED;
-  if (is_mp3)
-    err = play_mp3_file(f);
-  else
-    err = play_wav_file(f);
-
-  ESP_LOGI(TAG, "play_task after decode: err=%s s_stop=%d", esp_err_to_name(err), (int)s_stop_requested);
-
-  if (err == ESP_ERR_NOT_SUPPORTED)
-    ESP_LOGE(TAG, "Unsupported audio format");
-  else if (err != ESP_OK)
-    ESP_LOGE(TAG, "Playback failed: %s", esp_err_to_name(err));
-
-  fclose(f);
-
-done:
-  amp_disable();
-  i2s_teardown();
-  s_playing = false;
-  s_paused = false;
-  s_play_task = NULL;
-  if (s_play_task_exited_sem) {
-    xSemaphoreGive(s_play_task_exited_sem);
-    s_play_task_exited_sem = NULL;
-  }
-  ESP_LOGI(TAG, "play_task DONE playing=%d", (int)s_playing);
-  vTaskDelete(NULL);
 }
 
 void audio_init(void) {
   amp_gpio_configure();
-  s_volume = 50;
+  audio_update_gain(50);
   memset(s_silence_buf, 0, sizeof(s_silence_buf));
 
   if (!s_mp3_dec)
-    s_mp3_dec = (mp3dec_t *)calloc(1, sizeof(mp3dec_t));
+    s_mp3_dec = (mp3dec_t *)audio_alloc_mp3_dec();
   if (!s_mp3_buf)
-    s_mp3_buf = (uint8_t *)malloc(MP3_IO_BUF_SZ);
-}
-
-static void audio_start_async(char *path_copy) {
-  s_stop_requested = false;
-  s_paused = false;
-  for (int attempt = 0; attempt < AUDIO_TASK_CREATE_RETRY; attempt++) {
-    if (xTaskCreate(play_task, "audio_play", AUDIO_TASK_STACK_WORDS, path_copy,
-                    10, &s_play_task) == pdPASS) {
-      ESP_LOGI(TAG, "audio_start_async: task created, s_play_task=%p attempt=%d",
-               s_play_task, attempt + 1);
-      return;
+    s_mp3_buf = audio_alloc_mp3_buf();
+  if (!s_req_mutex)
+    s_req_mutex = xSemaphoreCreateMutex();
+  if (!s_audio_task) {
+    if (xTaskCreate(audio_task_main, "audio_task", AUDIO_TASK_STACK_BYTES,
+                    NULL, AUDIO_TASK_PRIORITY, &s_audio_task) != pdPASS) {
+      ESP_LOGE(TAG, "xTaskCreate(audio_task) failed");
+      s_audio_task = NULL;
     }
-    ESP_LOGW(TAG, "audio_start_async: xTaskCreate retry %d/%d", attempt + 1,
-             AUDIO_TASK_CREATE_RETRY);
-    vTaskDelay(pdMS_TO_TICKS(AUDIO_TASK_CREATE_WAIT_MS));
   }
-  ESP_LOGE(TAG, "audio_start_async: xTaskCreate FAILED");
-  free(path_copy);
-  s_play_task = NULL;
 }
 
-void audio_stop_playback(void) { s_stop_requested = true; }
+void audio_stop_playback(void) {
+  s_stop_requested = true;
+  if (s_req_mutex) {
+    xSemaphoreTake(s_req_mutex, portMAX_DELAY);
+    free(s_pending_path);
+    s_pending_path = NULL;
+    s_play_gen++;
+    xSemaphoreGive(s_req_mutex);
+  }
+}
 
 bool audio_is_playing(void) { return s_playing; }
 
-void audio_set_volume(uint8_t pct) {
-  if (pct > 100)
-    pct = 100;
-  s_volume = pct;
-}
+void audio_set_volume(uint8_t pct) { audio_update_gain(pct); }
 
 uint8_t audio_get_volume(void) { return s_volume; }
 
@@ -940,8 +1005,12 @@ bool audio_is_paused(void) { return s_paused; }
 void audio_seek_seconds(int delta) {
   if (!s_playing)
     return;
-  s_seek_delta_sec = delta;
-  s_seek_pending = true;
+  if (s_seek_pending)
+    s_seek_delta_sec += delta;
+  else {
+    s_seek_delta_sec = delta;
+    s_seek_pending = true;
+  }
 }
 
 uint32_t audio_get_position_ms(void) { return s_position_ms; }
@@ -971,28 +1040,27 @@ void audio_play_file_async(const char *path) {
   if (!path)
     return;
 
-  s_play_task_exited_sem = xSemaphoreCreateBinary();
-  audio_stop_playback();
-
-  if (s_play_task) {
-    if (s_play_task_exited_sem &&
-        xSemaphoreTake(s_play_task_exited_sem, pdMS_TO_TICKS(2000)) == pdTRUE) {
-      ESP_LOGI(TAG, "audio_play_file_async: old task exited cleanly");
-    } else {
-      ESP_LOGW(TAG, "audio_play_file_async: old task did not exit in 2s, forcing");
-    }
-  }
-  if (s_play_task_exited_sem) {
-    vSemaphoreDelete(s_play_task_exited_sem);
-    s_play_task_exited_sem = NULL;
-  }
-
   size_t len = strlen(path) + 1;
   char *copy = (char *)malloc(len);
   if (!copy)
     return;
   memcpy(copy, path, len);
-  audio_start_async(copy);
+
+  /* Abort current playback first, then publish the new track. */
+  s_stop_requested = true;
+  if (!s_req_mutex) {
+    free(copy);
+    return;
+  }
+  xSemaphoreTake(s_req_mutex, portMAX_DELAY);
+  free(s_pending_path);
+  s_pending_path = copy;
+  s_play_gen++;
+  s_pending_gen = s_play_gen;
+  xSemaphoreGive(s_req_mutex);
+
+  if (s_audio_task)
+    xTaskNotifyGive(s_audio_task);
 }
 
 void audio_play_wav_async(const char *path) { audio_play_file_async(path); }

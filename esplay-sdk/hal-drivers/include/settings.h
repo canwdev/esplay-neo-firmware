@@ -15,6 +15,7 @@ extern "C" {
  *********************/
 #include <stddef.h>
 #include <stdint.h>
+#include "settings_types.h"
 
 /*********************
  *      DEFINES
@@ -28,22 +29,6 @@ typedef enum esplay_scale_option {
   SCALE_FIT = 1,
   SCALE_STRETCH = 2
 } esplay_scale_option;
-
-typedef enum Setting {
-  SettingAudioVolume = 0,
-  SettingBacklight,
-  SettingPlayingMode,
-  SettingRomPath,
-  SettingScaleMode,
-  SettingWifi,
-  SettingAlg,
-  SettingUiTheme,
-  SettingBacklightTimeout,
-  SettingMusicSessionArmed,
-  SettingMusicSessionPath,
-  SettingEqPreset,
-  SettingMax,
-} Setting;
 
 typedef enum ScaleAlghorithm {
   NEAREST_NEIGHBOR = 0,
@@ -76,6 +61,9 @@ char *settings_load_str(Setting setting);
 /// Save string setting.
 /// Return 0 if saving was sucessfull
 int settings_save_str(Setting setting, const char *value);
+
+/// Flush pending debounced settings writes to NVS.
+void settings_flush(void);
 
 /// Boot application from selected partition slot
 void system_application_set(int slot);

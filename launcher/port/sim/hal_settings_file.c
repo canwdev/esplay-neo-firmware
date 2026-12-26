@@ -60,6 +60,10 @@ static bool parse_str_line(const char *line, int *out_id, const char **out_val) 
   return true;
 }
 
+int hal_settings_init(void) {
+  return 0;
+}
+
 int hal_settings_load(Setting id, int32_t *v) {
   if (!v || id < 0 || id >= SettingMax)
     return -1;
@@ -226,4 +230,7 @@ int hal_settings_save_str(Setting id, const char *value) {
   for (int i = 0; i < (int)SettingMax; i++)
     free(strings[i]);
   return 0;
+}
+
+void hal_settings_flush(void) {
 }

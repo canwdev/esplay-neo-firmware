@@ -8,9 +8,12 @@
 #include "ui_screen_test.h"
 #include "ui_settings.h"
 #include "ui_backlight.h"
+#include <string.h>
 
 static input_gamepad_state s_last;
+static input_gamepad_state s_sample;
 static bool s_last_valid;
+static bool s_sample_valid;
 static lv_timer_t *s_poll_timer;
 static bool s_block_enter_until_a_release;
 static bool s_swallow_until_all_released;
@@ -52,6 +55,8 @@ static void input_poll_timer_cb(lv_timer_t *t) {
   input_gamepad_state gp;
   hal_input_poll();
   hal_input_read(&gp);
+  s_sample = gp;
+  s_sample_valid = true;
 
   bool any_pressed = input_any_pressed(&gp);
 
@@ -161,6 +166,8 @@ static void input_poll_timer_cb(lv_timer_t *t) {
 
 void input_bridge_init(void) {
   s_last_valid = false;
+  s_sample_valid = false;
+  memset(&s_sample, 0, sizeof(s_sample));
   s_swallow_until_all_released = false;
   s_poll_dimmed = false;
   s_poll_timer = lv_timer_create(input_poll_timer_cb, INPUT_POLL_MS_ACTIVE, NULL);
@@ -175,9 +182,9 @@ void input_bridge_lvgl_read(lv_indev_t *indev, lv_indev_data_t *data) {
     return;
   }
 
-  input_gamepad_state gamepad_state;
-  hal_input_poll();
-  hal_input_read(&gamepad_state);
+  input_gamepad_state gamepad_state = s_sample;
+  if (!s_sample_valid)
+    memset(&gamepad_state, 0, sizeof(gamepad_state));
 
   data->state = LV_INDEV_STATE_RELEASED;
 

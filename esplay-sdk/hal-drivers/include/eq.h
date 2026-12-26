@@ -34,6 +34,9 @@ typedef enum {
 /** Set the active EQ preset (rebuilds all biquad coefficients). */
 void eq_set_preset(eq_preset_t preset);
 
+/** Update the sample rate used to compute filter coefficients. */
+void eq_set_sample_rate(uint32_t sample_rate_hz);
+
 /** Return the current preset. */
 eq_preset_t eq_get_preset(void);
 

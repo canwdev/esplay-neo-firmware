@@ -9,6 +9,7 @@
 
 #include "eq.h"
 #include <math.h>
+#include <stdbool.h>
 #include <string.h>
 
 #ifndef M_PI
@@ -27,6 +28,7 @@ typedef struct {
   float b0, b1, b2;   /* feed-forward coefficients   */
   float a1, a2;       /* feed-back coefficients (sign from DF I convention:
                          y[n] = b0*x + b1*x1 + b2*x2 - a1*y1 - a2*y2) */
+  bool active;
 } biquad_coeff_t;
 
 typedef struct {
@@ -37,6 +39,7 @@ typedef struct {
 /* ------------------------------------------------------------------ static state */
 
 static eq_preset_t    s_preset = EQ_PRESET_NORMAL;
+static float          s_sample_rate = EQ_DEFAULT_FS;
 static biquad_coeff_t s_coeff[EQ_BANDS];
 static biquad_state_t s_state_l[EQ_BANDS];   /* left  channel per-band history */
 static biquad_state_t s_state_r[EQ_BANDS];   /* right channel per-band history */
@@ -53,6 +56,7 @@ static void coeff_passthrough(biquad_coeff_t *c) {
   c->b2 = 0.0f;
   c->a1 = 0.0f;
   c->a2 = 0.0f;
+  c->active = false;
 }
 
 /* ---- RBJ low-shelf --------------------------------------------------- */
@@ -77,6 +81,7 @@ static void coeff_low_shelf(biquad_coeff_t *c, float fc, float gain_db,
   c->b2 = b2 * inv_a0;
   c->a1 = a1 * inv_a0;
   c->a2 = a2 * inv_a0;
+  c->active = true;
 }
 
 /* ---- RBJ high-shelf -------------------------------------------------- */
@@ -101,6 +106,7 @@ static void coeff_high_shelf(biquad_coeff_t *c, float fc, float gain_db,
   c->b2 = b2 * inv_a0;
   c->a1 = a1 * inv_a0;
   c->a2 = a2 * inv_a0;
+  c->active = true;
 }
 
 /* ---- RBJ peaking (band) ---------------------------------------------- */
@@ -125,11 +131,12 @@ static void coeff_peaking(biquad_coeff_t *c, float fc, float gain_db,
   c->b2 = b2 * inv_a0;
   c->a1 = a1 * inv_a0;
   c->a2 = a2 * inv_a0;
+  c->active = true;
 }
 
 /* ---- build all bands for a preset ------------------------------------ */
 static void eq_build_preset(eq_preset_t preset) {
-  float fs = EQ_DEFAULT_FS;
+  float fs = s_sample_rate;
 
   /* start with all bands pass-through */
   for (int i = 0; i < EQ_BANDS; i++)
@@ -196,6 +203,18 @@ void eq_set_preset(eq_preset_t preset) {
   eq_build_preset(preset);
 }
 
+void eq_set_sample_rate(uint32_t sample_rate_hz) {
+  if (sample_rate_hz < 8000 || sample_rate_hz > 96000)
+    return;
+  float fs = (float)sample_rate_hz;
+  if (fs == s_sample_rate)
+    return;
+  s_sample_rate = fs;
+  memset(s_state_l, 0, sizeof(s_state_l));
+  memset(s_state_r, 0, sizeof(s_state_r));
+  eq_build_preset(s_preset);
+}
+
 eq_preset_t eq_get_preset(void) { return s_preset; }
 
 void eq_next_preset(void) {
@@ -215,10 +234,22 @@ void eq_process_block(int16_t *samples, size_t count) {
   if (s_preset == EQ_PRESET_NORMAL)
     return;
 
+  bool any_active = false;
+  for (int b = 0; b < EQ_BANDS; b++) {
+    if (s_coeff[b].active) {
+      any_active = true;
+      break;
+    }
+  }
+  if (!any_active)
+    return;
+
   for (size_t i = 0; i < count; i++) {
     float y = (float)samples[i];
 
     for (int b = 0; b < EQ_BANDS; b++) {
+      if (!s_coeff[b].active)
+        continue;
       biquad_state_t *st = (i & 1) ? &s_state_r[b] : &s_state_l[b];
       y = biquad_tick(&s_coeff[b], st, y);
     }

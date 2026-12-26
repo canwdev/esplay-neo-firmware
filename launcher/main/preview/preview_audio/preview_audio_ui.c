@@ -15,6 +15,15 @@
 
 /* ---- helpers ---- */
 
+static void audio_ui_label_set(lv_obj_t *lbl, const char *text) {
+  if (!lbl || !lv_obj_is_valid(lbl) || !text)
+    return;
+  const char *cur = lv_label_get_text(lbl);
+  if (cur && strcmp(cur, text) == 0)
+    return;
+  lv_label_set_text(lbl, text);
+}
+
 static const char *play_mode_text(play_mode_t m) {
   switch (m) {
     case PLAY_MODE_LIST_LOOP:   return LV_SYMBOL_LOOP " All Loop";
@@ -191,13 +200,37 @@ bool audio_ui_build(audio_ui_t *ui, lv_obj_t *screen,
   ui->last_track_index    = -1;
   ui->last_track_count    = -1;
   ui->last_tech_text[0]   = '\0';
+  ui->last_lrc_text[0]    = '\0';
 
   return true;
+}
+
+void audio_ui_reset_track(audio_ui_t *ui) {
+  if (!ui)
+    return;
+  ui->last_progress    = -1;
+  ui->last_pos_sec     = UINT32_MAX;
+  ui->last_dur_sec     = UINT32_MAX;
+  ui->last_track_index = -1;
+  ui->last_track_count = -1;
+  ui->last_tech_text[0] = '\0';
+  ui->last_lrc_text[0]  = '\0';
+}
+
+void audio_ui_set_volume(audio_ui_t *ui, uint8_t volume) {
+  if (!ui || !ui->vol_pct_label)
+    return;
+  if (volume == ui->last_vol)
+    return;
+  ui->last_vol = volume;
+  if (lv_obj_is_valid(ui->vol_pct_label))
+    lv_label_set_text_fmt(ui->vol_pct_label, "%u%%", volume);
 }
 
 /* ---- update ---- */
 
 void audio_ui_update(audio_ui_t *ui, bool force, const audio_ui_snap_t *snap) {
+  (void)force;
   if (!ui || !snap)
     return;
   /* No point updating widgets the user cannot see. */
@@ -209,30 +242,18 @@ void audio_ui_update(audio_ui_t *ui, bool force, const audio_ui_snap_t *snap) {
       !lv_obj_is_valid(ui->time_pos_label) || !lv_obj_is_valid(ui->status_label))
     return;
 
-  if (!force) {
-    uint32_t now = lv_tick_get();
-    if ((now - ui->last_ui_ms) < 250)
-      return;
-    ui->last_ui_ms = now;
-  } else {
-    ui->last_ui_ms = lv_tick_get();
-  }
-
   /* progress bar */
-  if (force || snap->progress != ui->last_progress) {
+  if (snap->progress != ui->last_progress) {
     lv_bar_set_value(ui->progress_bar, snap->progress, LV_ANIM_OFF);
     ui->last_progress = snap->progress;
   }
 
   /* volume */
-  if (force || snap->volume != ui->last_vol) {
-    ui->last_vol = snap->volume;
-    if (ui->vol_pct_label && lv_obj_is_valid(ui->vol_pct_label))
-      lv_label_set_text_fmt(ui->vol_pct_label, "%u%%", snap->volume);
-  }
+  if (snap->volume != ui->last_vol)
+    audio_ui_set_volume(ui, snap->volume);
 
   /* time pos */
-  if (force || snap->pos_sec != ui->last_pos_sec) {
+  if (snap->pos_sec != ui->last_pos_sec) {
     if (ui->time_pos_label && lv_obj_is_valid(ui->time_pos_label))
       lv_label_set_text_fmt(ui->time_pos_label, "%lu:%02lu",
                             (unsigned long)(snap->pos_sec / 60),
@@ -241,7 +262,7 @@ void audio_ui_update(audio_ui_t *ui, bool force, const audio_ui_snap_t *snap) {
   }
 
   /* time dur */
-  if (force || snap->dur_sec != ui->last_dur_sec) {
+  if (snap->dur_sec != ui->last_dur_sec) {
     if (ui->time_dur_label && lv_obj_is_valid(ui->time_dur_label))
       lv_label_set_text_fmt(ui->time_dur_label, "%lu:%02lu",
                             (unsigned long)(snap->dur_sec / 60),
@@ -252,7 +273,7 @@ void audio_ui_update(audio_ui_t *ui, bool force, const audio_ui_snap_t *snap) {
   /* track "3/12" */
   if (ui->track_label && lv_obj_is_valid(ui->track_label) &&
       snap->track_count > 0) {
-    if (force || snap->track_index != ui->last_track_index ||
+    if (snap->track_index != ui->last_track_index ||
         snap->track_count != ui->last_track_count) {
       lv_label_set_text_fmt(ui->track_label, "%d/%d",
                             snap->track_index + 1, snap->track_count);
@@ -262,7 +283,7 @@ void audio_ui_update(audio_ui_t *ui, bool force, const audio_ui_snap_t *snap) {
   }
 
   /* status: Playing / Paused / Stopped */
-  if (force || snap->paused != ui->last_paused ||
+  if (snap->paused != ui->last_paused ||
       snap->playing != ui->last_playing) {
     if (snap->paused)
       lv_label_set_text(ui->status_label, LV_SYMBOL_PAUSE " Paused");
@@ -277,7 +298,7 @@ void audio_ui_update(audio_ui_t *ui, bool force, const audio_ui_snap_t *snap) {
   /* tech label (codec, sample rate, bitrate…) — dedup by string */
   if (snap->tech_text && snap->tech_text[0] &&
       ui->tech_label && lv_obj_is_valid(ui->tech_label)) {
-    if (force || strcmp(snap->tech_text, ui->last_tech_text) != 0) {
+    if (strcmp(snap->tech_text, ui->last_tech_text) != 0) {
       strlcpy(ui->last_tech_text, snap->tech_text,
               sizeof(ui->last_tech_text));
       lv_label_set_text(ui->tech_label, snap->tech_text);
@@ -286,8 +307,12 @@ void audio_ui_update(audio_ui_t *ui, bool force, const audio_ui_snap_t *snap) {
 
   /* lyric line */
   if (snap->lrc_text && ui->lyric_label &&
-      lv_obj_is_valid(ui->lyric_label))
-    lv_label_set_text(ui->lyric_label, snap->lrc_text);
+      lv_obj_is_valid(ui->lyric_label)) {
+    if (strcmp(snap->lrc_text, ui->last_lrc_text) != 0) {
+      strlcpy(ui->last_lrc_text, snap->lrc_text, sizeof(ui->last_lrc_text));
+      lv_label_set_text(ui->lyric_label, snap->lrc_text);
+    }
+  }
 }
 
 /* ---- close ---- */
@@ -316,20 +341,17 @@ void audio_ui_set_title(audio_ui_t *ui, const char *text) {
   if (!ui || !text)
     return;
   ui_chrome_set_title(&ui->chrome, text);
-  if (ui->tag_title_label && lv_obj_is_valid(ui->tag_title_label))
-    lv_label_set_text(ui->tag_title_label, text);
+  audio_ui_label_set(ui->tag_title_label, text);
 }
 
 void audio_ui_set_mode(audio_ui_t *ui, play_mode_t mode) {
   if (!ui)
     return;
-  if (ui->mode_label && lv_obj_is_valid(ui->mode_label))
-    lv_label_set_text(ui->mode_label, play_mode_text(mode));
+  audio_ui_label_set(ui->mode_label, play_mode_text(mode));
 }
 
 void audio_ui_set_eq(audio_ui_t *ui, const char *name) {
   if (!ui || !name)
     return;
-  if (ui->eq_label && lv_obj_is_valid(ui->eq_label))
-    lv_label_set_text(ui->eq_label, name);
+  audio_ui_label_set(ui->eq_label, name);
 }

@@ -1,4 +1,5 @@
 #include "hal_system.h"
+#include "hal_settings.h"
 
 #include "esp_app_desc.h"
 #include "esp_system.h"
@@ -9,5 +10,6 @@ const char *hal_system_app_version(void) {
 }
 
 void hal_system_reboot(void) {
+  hal_settings_flush();
   esp_restart();
 }

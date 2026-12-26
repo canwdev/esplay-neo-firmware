@@ -16,6 +16,9 @@ void platform_log(int level, const char *tag, const char *fmt, ...) {
   else
     esp_level = ESP_LOG_DEBUG;
 
+  if (esp_level > esp_log_level_get(tag ? tag : ""))
+    return;
+
   char buf[384];
   buf[0] = '\0';
 
@@ -24,10 +27,9 @@ void platform_log(int level, const char *tag, const char *fmt, ...) {
   int n = vsnprintf(buf, sizeof(buf), fmt ? fmt : "", ap);
   va_end(ap);
 
-  size_t len = 0;
-  while (len < sizeof(buf) && buf[len] != '\0')
-    len++;
-
+  size_t len = (n > 0) ? (size_t)n : 0;
+  if (len >= sizeof(buf))
+    len = sizeof(buf) - 1;
   if (len == 0) {
     buf[0] = '\n';
     buf[1] = '\0';
@@ -41,6 +43,5 @@ void platform_log(int level, const char *tag, const char *fmt, ...) {
     }
   }
 
-  (void)n;
   esp_log_write(esp_level, tag ? tag : "", "%s", buf);
 }

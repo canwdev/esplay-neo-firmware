@@ -4,6 +4,8 @@
 #include "preview_audio_tags.h"
 #include "preview_audio_ui.h"
 
+#include "ui_backlight.h"
+
 #include "audio.h"
 #include "eq.h"
 #include "id3.h"
@@ -12,6 +14,7 @@
 #include "input_bridge.h"
 #include "input_repeat.h"
 #include "platform_log.h"
+#include "platform_mem.h"
 #include "platform_time.h"
 #include "ui_home.h"
 #include "ui_settings.h"
@@ -30,7 +33,7 @@
 
 static const char *TAG = "preview_audio";
 
-#define PREVIEW_AUDIO_LOGI(...) platform_log(PLATFORM_LOG_INFO, TAG, __VA_ARGS__)
+#define PREVIEW_AUDIO_LOGI(...) platform_log(PLATFORM_LOG_DEBUG, TAG, __VA_ARGS__)
 #define PREVIEW_AUDIO_LOGW(...) platform_log(PLATFORM_LOG_WARN, TAG, __VA_ARGS__)
 #define PREVIEW_AUDIO_LOGE(...) platform_log(PLATFORM_LOG_ERROR, TAG, __VA_ARGS__)
 
@@ -56,6 +59,11 @@ static play_mode_t s_play_mode;
 static bool s_track_confirmed_playing;
 static input_repeat_state_t s_volume_repeat;
 static input_repeat_state_t s_seek_repeat;
+
+static audio_track_info_t s_last_ti;
+static bool s_last_ti_valid;
+static bool s_last_lrc_flag;
+static char s_tech_buf[128];
 
 static const char *preview_audio_current_path(void);
 static void preview_audio_reset_session_state(void);
@@ -132,6 +140,12 @@ static bool preview_audio_can_open(const char *path) {
 static void preview_audio_update_ui(bool force) {
   if (!s_active)
     return;
+  if (!ui_backlight_is_on())
+    return;
+  uint32_t now = lv_tick_get();
+  if (!force && (uint32_t)(now - s_ui.last_ui_ms) < 250)
+    return;
+  s_ui.last_ui_ms = now;
 
   uint32_t pos = audio_get_position_ms();
   uint32_t dur = audio_get_duration_ms();
@@ -139,11 +153,17 @@ static void preview_audio_update_ui(bool force) {
     dur = 1;
   int progress = (int32_t)(pos * 100 / dur);
 
-  char tech_buf[128] = "";
-  audio_track_info_t ti;
-  if (audio_get_track_info(&ti)) {
-    audio_tag_format_tech(tech_buf, sizeof(tech_buf), &ti,
-                           preview_audio_lrc_has_data());
+  bool lrc_has = preview_audio_lrc_has_data();
+  audio_track_info_t ti = {0};
+  bool have_ti = audio_get_track_info(&ti);
+  if (!s_last_ti_valid || have_ti != s_last_ti_valid ||
+      memcmp(&ti, &s_last_ti, sizeof(ti)) != 0 ||
+      lrc_has != s_last_lrc_flag) {
+    audio_tag_format_tech(s_tech_buf, sizeof(s_tech_buf), have_ti ? &ti : NULL,
+                           lrc_has);
+    s_last_ti = ti;
+    s_last_ti_valid = have_ti;
+    s_last_lrc_flag = lrc_has;
   }
 
   audio_ui_snap_t snap = {
@@ -155,7 +175,7 @@ static void preview_audio_update_ui(bool force) {
     .playing     = audio_is_playing(),
     .track_index = s_pl.current_index,
     .track_count = s_pl.count,
-    .tech_text   = tech_buf,
+    .tech_text   = s_tech_buf,
     .lrc_text    = preview_audio_lrc_get_text(pos, force),
   };
 
@@ -174,7 +194,7 @@ static void preview_audio_apply_volume_delta(int delta) {
     v = 100;
   audio_set_volume((uint8_t)v);
   ui_settings_sync_volume((uint8_t)v);
-  preview_audio_update_ui(true);
+  audio_ui_set_volume(&s_ui, (uint8_t)v);
 }
 
 static void preview_audio_apply_seek_delta(int delta_seconds) {
@@ -260,19 +280,19 @@ static void preview_audio_seek_hold_tick(const input_gamepad_state *gp) {
 /* ------------------------------------------------------------------ playback */
 
 static void preview_audio_start_track(const char *path) {
-  PREVIEW_AUDIO_LOGI("start_track ENTER: path=%s", path);
+  PREVIEW_AUDIO_LOGI("start_track: %s", path);
   strlcpy(s_current_path, path, sizeof(s_current_path));
   s_track_confirmed_playing = false;
 
   /* ---- Read ID3 tags before starting audio (avoids file access race) ---- */
   const char *bn = fm_base_name(path);
-  mp3_tags_t tags;
-  memset(&tags, 0, sizeof(tags));
-  bool has_tags = mp3_read_tags(path, &tags);
-
-  PREVIEW_AUDIO_LOGI("title='%s' (len=%u) artist='%s' album='%s'",
-                     tags.title, (unsigned)strlen(tags.title),
-                     tags.artist, tags.album);
+  mp3_tags_t *tags = NULL;
+  bool has_tags = false;
+  if (fm_is_mp3_filename(bn)) {
+    tags = (mp3_tags_t *)platform_malloc(sizeof(mp3_tags_t));
+    if (tags)
+      has_tags = mp3_read_tags(path, tags);
+  }
 
   preview_audio_ensure_session_timer();
   preview_audio_persist_state(true);
@@ -281,7 +301,7 @@ static void preview_audio_start_track(const char *path) {
   audio_ui_set_title(&s_ui, bn);
 
   /* cache ID3 tags so restore-foreground can repopulate labels */
-  audio_tag_cache_from_id3(&s_tag_cache, bn, has_tags ? &tags : NULL);
+  audio_tag_cache_from_id3(&s_tag_cache, bn, has_tags ? tags : NULL);
 
   /* update card labels from tag cache */
   if (s_ui.tag_title_label && lv_obj_is_valid(s_ui.tag_title_label))
@@ -292,11 +312,13 @@ static void preview_audio_start_track(const char *path) {
   /* parse built-in LRC lyrics */
   if (s_ui.lyric_label && lv_obj_is_valid(s_ui.lyric_label))
     lv_label_set_text(s_ui.lyric_label, "");
-  preview_audio_lrc_parse(has_tags && tags.lyrics[0] ? tags.lyrics : NULL);
+  preview_audio_lrc_parse(has_tags && tags && tags->lyrics[0] ? tags->lyrics
+                                                              : NULL);
+  if (tags)
+    platform_free(tags);
 
-  bool now_playing = audio_is_playing();
-  PREVIEW_AUDIO_LOGI("start_track EXIT: now_playing=%d has_tags=%d",
-                     now_playing, has_tags);
+  s_last_ti_valid = false;
+  audio_ui_reset_track(&s_ui);
   preview_audio_update_ui(true);
 }
 
@@ -324,9 +346,12 @@ static bool preview_audio_prepare_session(const char *path, char *shared_names,
                                           int shared_count, int shared_index,
                                           int shared_name_stride,
                                           const char *cwd_override) {
-  if (!path || path[0] == '\0')
+  if (!path || path[0] == '\0') {
+    platform_free(shared_names);
     return false;
+  }
 
+  audio_playlist_free(&s_pl);
   audio_playlist_init(&s_pl);
   s_close_to_background = false;
   strlcpy(s_current_path, path, sizeof(s_current_path));
@@ -349,18 +374,21 @@ static bool preview_audio_open(const char *path, preview_open_args_t *args) {
   if (s_session_active)
     preview_audio_stop_session_internal();
 
-  if (!preview_audio_prepare_session(path, (char *)args->shared_names,
+  char *shared = (char *)args->shared_names;
+  args->shared_names = NULL;
+  if (!preview_audio_prepare_session(path, shared,
                                      args->shared_count, args->shared_index,
                                      args->shared_name_stride, args->cwd))
     return false;
-  args->shared_names = NULL;
 
   const char *title  = fm_base_name(path);
   const char *artist = "";
 
   if (!audio_ui_build(&s_ui, args->screen, title, artist,
-                       s_play_mode, eq_preset_name(eq_get_preset())))
+                       s_play_mode, eq_preset_name(eq_get_preset()))) {
+    preview_audio_reset_session_state();
     return false;
+  }
   s_active = true;
   preview_audio_reset_adjust_repeats();
   preview_audio_start_track(path);
@@ -611,6 +639,7 @@ bool preview_audio_restore_foreground(lv_obj_t *screen, lv_group_t *input_group)
   /* Chrome title always shows the file name (not the ID3 tag title). */
   ui_chrome_set_title(&s_ui.chrome, fm_base_name(s_current_path));
   preview_audio_reset_adjust_repeats();
+  preview_audio_lrc_seek_reset();
   preview_set_active(&preview_audio_app);
   preview_audio_session_tick(true);
   return true;

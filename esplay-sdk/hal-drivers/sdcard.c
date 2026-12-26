@@ -7,7 +7,9 @@
 #include "sdmmc_cmd.h"
 #include <ctype.h>
 #include <dirent.h>
+#include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -16,34 +18,8 @@ static sdmmc_card_t *card = NULL;
 static char *mounted_path = NULL;
 static const char *TAG = "hal-sdcard";
 
-// Sorting Helpers
-static int strcicmp(char const *a, char const *b) {
-  for (;; a++, b++) {
-    int d = tolower((unsigned char)*a) - tolower((unsigned char)*b);
-    if (d != 0 || !*a)
-      return d;
-  }
-}
-
-static void quick_sort(char *arr[], int low, int high) {
-  if (low < high) {
-    char *pivot = arr[high];
-    int i = low - 1;
-    for (int j = low; j < high; j++) {
-      if (strcicmp(arr[j], pivot) < 0) {
-        i++;
-        char *tmp = arr[i];
-        arr[i] = arr[j];
-        arr[j] = tmp;
-      }
-    }
-    char *tmp = arr[i + 1];
-    arr[i + 1] = arr[high];
-    arr[high] = tmp;
-    int pi = i + 1;
-    quick_sort(arr, low, pi - 1);
-    quick_sort(arr, pi + 1, high);
-  }
+static int sdcard_name_compare(const void *a, const void *b) {
+  return strcasecmp(*(const char *const *)a, *(const char *const *)b);
 }
 
 // SD Card Logic
@@ -59,7 +35,7 @@ esp_err_t sdcard_open(const char *base_path) {
 
   esp_vfs_fat_sdmmc_mount_config_t mount_config = {
       .format_if_mount_failed = false,
-      .max_files = 5,
+      .max_files = 8,
       .allocation_unit_size = CONFIG_WL_SECTOR_SIZE};
 
   esp_err_t ret = esp_vfs_fat_sdmmc_mount(base_path, &host, &slot_config,
@@ -97,33 +73,47 @@ int sdcard_files_get(const char *path, const char *extension,
                      char ***filesOut) {
   const int MAX_FILES = 1024;
   int count = 0;
-  char **result = malloc(MAX_FILES * sizeof(char *));
-  DIR *dir = opendir(path);
-  if (!dir || !result)
+
+  if (filesOut)
+    *filesOut = NULL;
+  if (!path || !extension || !filesOut)
     return 0;
 
-  struct dirent *entry;
-  int ext_len = strlen(extension);
+  char **result = malloc(MAX_FILES * sizeof(char *));
+  if (!result)
+    return 0;
+  DIR *dir = opendir(path);
+  if (!dir) {
+    free(result);
+    return 0;
+  }
 
-  while ((entry = readdir(dir)) != NULL) {
+  struct dirent *entry;
+  int ext_len = (int)strlen(extension);
+
+  while ((entry = readdir(dir)) != NULL && count < MAX_FILES) {
     if (entry->d_name[0] == '.')
       continue;
-    int name_len = strlen(entry->d_name);
+    int name_len = (int)strlen(entry->d_name);
     if (name_len <= ext_len)
       continue;
 
     char *file_ext = &entry->d_name[name_len - ext_len];
     if (strcasecmp(file_ext, extension) == 0) {
       result[count] = strdup(entry->d_name);
-      if (++count >= MAX_FILES)
-        break;
+      if (result[count])
+        count++;
     }
   }
   closedir(dir);
-  if (count > 0)
-    quick_sort(result, 0, count - 1);
-  *filesOut = result;
-  return count;
+
+  if (count > 0) {
+    qsort(result, (size_t)count, sizeof(char *), sdcard_name_compare);
+    *filesOut = result;
+    return count;
+  }
+  free(result);
+  return 0;
 }
 
 void sdcard_files_free(char **files, int count) {
@@ -157,7 +147,7 @@ char *sdcard_create_savefile_path(const char *base_path, const char *fileName) {
     return NULL;
 
   char ext[16];
-  strncpy(ext, dot + 1, sizeof(ext));
+  snprintf(ext, sizeof(ext), "%.15s", dot + 1);
 
   char *path;
   asprintf(&path, "%s/esplay/data/%s/%s.sav", base_path, ext, fileName);

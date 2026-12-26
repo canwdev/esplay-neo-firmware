@@ -61,7 +61,9 @@ typedef struct {
   bmp_meta_t meta;
   FILE *file;
   uint8_t *row_buf;
-  bmp_decode_fn decode_fn;
+  int32_t row_cache_base;
+  int32_t row_cache_count;
+  int32_t row_cache_rows;
   uint8_t pixel_bytes;
   lv_draw_buf_t *canvas_draw_bufs[BMP_CANVAS_TILES_MAX];
   uint32_t scale;
@@ -73,7 +75,6 @@ typedef struct {
   lv_coord_t canvas_w;
   lv_coord_t canvas_h;
   uint32_t canvas_scale;
-  int32_t cached_row;
   int32_t canvas_tiles;
   bool fit_mode;
   lv_obj_t *label_1to1;
@@ -261,6 +262,32 @@ static uint32_t bmp_canvas_bytes(lv_coord_t w, lv_coord_t h) {
   return (uint32_t)LV_DRAW_BUF_SIZE(w, h, LV_COLOR_FORMAT_NATIVE);
 }
 
+/* Canvas tiles hold large images; prefer PSRAM so 1:1 zoom does not fail on
+ * fragmented internal RAM. Falls back to malloc when PSRAM is unavailable. */
+static lv_draw_buf_t *bmp_canvas_draw_buf_create(uint32_t w, uint32_t h) {
+  lv_color_format_t cf = LV_COLOR_FORMAT_NATIVE;
+  uint32_t stride = lv_draw_buf_width_to_stride(w, cf);
+  uint32_t size = LV_DRAW_BUF_SIZE(w, h, cf);
+  void *data = platform_malloc_prefer_psram(size);
+  if (!data)
+    return NULL;
+  lv_draw_buf_t *draw_buf =
+      (lv_draw_buf_t *)lv_malloc_zeroed(sizeof(lv_draw_buf_t));
+  if (!draw_buf) {
+    platform_free(data);
+    return NULL;
+  }
+  if (lv_draw_buf_init(draw_buf, w, h, cf, stride, data, size) !=
+      LV_RESULT_OK) {
+    lv_free(draw_buf);
+    platform_free(data);
+    return NULL;
+  }
+  lv_draw_buf_set_flag(draw_buf, LV_IMAGE_FLAGS_MODIFIABLE);
+  lv_draw_buf_set_flag(draw_buf, LV_IMAGE_FLAGS_ALLOCATED);
+  return draw_buf;
+}
+
 static uint32_t bmp_current_canvas_bytes(void) {
   uint32_t total = 0;
   for (int i = 0; i < s_state.canvas_tiles; i++) {
@@ -323,14 +350,16 @@ static uint32_t bmp_scale_fit_budget_with_reserve(uint32_t scale,
 
 static uint16_t bmp_decode_16(const uint8_t *src) {
   uint16_t v = bmp_u16(src);
-  uint8_t r = (uint8_t)(((v >> 11) & 0x1F) << 3);
-  uint8_t g = (uint8_t)(((v >> 5) & 0x3F) << 2);
-  uint8_t b = (uint8_t)((v & 0x1F) << 3);
-  return lv_color_to_u16(lv_color_make(r, g, b));
+  uint16_t r = (uint16_t)(((v >> 11) & 0x1F) << 3);
+  uint16_t g = (uint16_t)(((v >> 5) & 0x3F) << 2);
+  uint16_t b = (uint16_t)((v & 0x1F) << 3);
+  return (uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
 }
 
-static uint16_t bmp_decode_24(const uint8_t *src) {
-  return lv_color_to_u16(lv_color_make(src[2], src[1], src[0]));
+static inline uint16_t bmp_decode_24(const uint8_t *src) {
+  return (uint16_t)(((uint16_t)(src[2] & 0xF8) << 8) |
+                    ((uint16_t)(src[1] & 0xFC) << 3) |
+                    ((uint16_t)src[0] >> 3));
 }
 
 static void bmp_release_doc(void) {
@@ -366,48 +395,54 @@ static void bmp_release_canvas(void) {
   s_state.canvas_scale = 0;
 }
 
-static bool bmp_load_row(int32_t src_y) {
-  long pos;
-  int32_t file_row;
-
+static const uint8_t *bmp_get_row(int32_t src_y) {
   if (!s_state.file || !s_state.row_buf) {
-    platform_log(PLATFORM_LOG_ERROR, TAG, "row load precheck failed file=%p row_buf=%p",
-                 (void *)s_state.file, (void *)s_state.row_buf);
-    return false;
+    platform_log(PLATFORM_LOG_ERROR, TAG, "row precheck failed");
+    return NULL;
   }
   if (src_y < 0 || src_y >= s_state.meta.height) {
-    platform_log(PLATFORM_LOG_ERROR, TAG, "row out of range y=%d h=%d", (int)src_y,
-                 (int)s_state.meta.height);
-    return false;
-  }
-  if (s_state.cached_row == src_y)
-    return true;
-
-  file_row = s_state.meta.top_down ? src_y : (s_state.meta.height - 1 - src_y);
-  pos = (long)(s_state.meta.data_offset +
-               s_state.meta.row_size_bytes * (uint32_t)file_row);
-  if (fseek(s_state.file, pos, SEEK_SET) != 0) {
-    platform_log(PLATFORM_LOG_ERROR, TAG,
-                 "row seek failed y=%d file_row=%d pos=%ld off=%lu row=%lu file=%lu",
-                 (int)src_y, (int)file_row, pos,
-                 (unsigned long)s_state.meta.data_offset,
-                 (unsigned long)s_state.meta.row_size_bytes,
-                 (unsigned long)s_state.meta.file_size);
-    return false;
-  }
-  clearerr(s_state.file);
-  size_t n = fread(s_state.row_buf, 1, s_state.meta.row_size_bytes, s_state.file);
-  if (n != s_state.meta.row_size_bytes) {
-    platform_log(PLATFORM_LOG_ERROR, TAG,
-                 "row read failed y=%d file_row=%d pos=%ld got=%lu need=%lu eof=%d err=%d",
-                 (int)src_y, (int)file_row, pos, (unsigned long)n,
-                 (unsigned long)s_state.meta.row_size_bytes, feof(s_state.file),
-                 ferror(s_state.file));
-    return false;
+    platform_log(PLATFORM_LOG_ERROR, TAG, "row out of range y=%d h=%d",
+                 (int)src_y, (int)s_state.meta.height);
+    return NULL;
   }
 
-  s_state.cached_row = src_y;
-  return true;
+  if (s_state.row_cache_count <= 0 || src_y < s_state.row_cache_base ||
+      src_y >= s_state.row_cache_base + s_state.row_cache_count) {
+    int32_t rows = s_state.row_cache_rows;
+    if (rows < 1)
+      rows = 1;
+    if (rows > s_state.meta.height - src_y)
+      rows = s_state.meta.height - src_y;
+
+    long file_row_start;
+    if (s_state.meta.top_down) {
+      file_row_start = (long)src_y;
+    } else {
+      file_row_start = (long)(s_state.meta.height - 1 - src_y) - (long)rows + 1;
+    }
+    long pos = (long)(s_state.meta.data_offset +
+                      s_state.meta.row_size_bytes * (uint32_t)file_row_start);
+    if (fseek(s_state.file, pos, SEEK_SET) != 0) {
+      platform_log(PLATFORM_LOG_ERROR, TAG, "row seek failed y=%d pos=%ld",
+                   (int)src_y, pos);
+      return NULL;
+    }
+    clearerr(s_state.file);
+    size_t want = (size_t)s_state.meta.row_size_bytes * (size_t)rows;
+    size_t n = fread(s_state.row_buf, 1, want, s_state.file);
+    if (n != want) {
+      platform_log(PLATFORM_LOG_ERROR, TAG,
+                   "row read failed y=%d got=%lu need=%lu", (int)src_y,
+                   (unsigned long)n, (unsigned long)want);
+      return NULL;
+    }
+    s_state.row_cache_base = src_y;
+    s_state.row_cache_count = rows;
+  }
+
+  int32_t rel = src_y - s_state.row_cache_base;
+  int32_t idx = s_state.meta.top_down ? rel : (s_state.row_cache_count - 1 - rel);
+  return s_state.row_buf + (size_t)idx * s_state.meta.row_size_bytes;
 }
 
 static void bmp_clamp_pan(int32_t draw_w, int32_t draw_h) {
@@ -476,10 +511,8 @@ static bool bmp_ensure_canvas(uint32_t scale) {
 
   need = bmp_canvas_bytes(req_w, req_h);
   current = bmp_current_canvas_bytes();
-
-  if (s_state.canvas_draw_bufs[0] && need <= current) {
-    bmp_release_canvas();
-  }
+  (void)need;
+  (void)current;
 
   bmp_release_canvas();
   
@@ -495,8 +528,8 @@ static bool bmp_ensure_canvas(uint32_t scale) {
     }
     
     if (th > 0) {
-      lv_draw_buf_t *draw_buf = lv_draw_buf_create((uint32_t)req_w, (uint32_t)th,
-                                                    LV_COLOR_FORMAT_NATIVE, LV_STRIDE_AUTO);
+      lv_draw_buf_t *draw_buf = bmp_canvas_draw_buf_create(
+          (uint32_t)req_w, (uint32_t)th);
       if (!draw_buf) {
         platform_log(PLATFORM_LOG_WARN, TAG,
                      "alloc failed for tile %d row=%lu th=%d largest=%lu free=%lu scale=%u",
@@ -527,6 +560,57 @@ static bool bmp_ensure_canvas(uint32_t scale) {
   s_state.canvas_w = req_w;
   s_state.canvas_h = req_h;
   s_state.canvas_scale = scale;
+  if (s_state.label_1to1)
+    lv_obj_move_foreground(s_state.label_1to1);
+  if (s_state.label_status)
+    lv_obj_move_foreground(s_state.label_status);
+  return true;
+}
+
+static bool bmp_render_row_1to1(uint16_t *dst, const uint8_t *row,
+                                int32_t src_start_x, int32_t canvas_w,
+                                int32_t img_w, uint16_t bpp) {
+  uint8_t px_bytes = s_state.pixel_bytes;
+  if (bpp == 16) {
+    for (int32_t x = 0; x < canvas_w; ++x) {
+      int32_t sx = src_start_x + x;
+      if (sx < 0) sx = 0;
+      else if (sx >= img_w) sx = img_w - 1;
+      dst[x] = bmp_decode_16(row + (size_t)sx * 2);
+    }
+  } else {
+    for (int32_t x = 0; x < canvas_w; ++x) {
+      int32_t sx = src_start_x + x;
+      if (sx < 0) sx = 0;
+      else if (sx >= img_w) sx = img_w - 1;
+      dst[x] = bmp_decode_24(row + (size_t)sx * px_bytes);
+    }
+  }
+  return true;
+}
+
+static bool bmp_render_row_scaled(uint16_t *dst, const uint8_t *row,
+                                  uint32_t acc_x, uint32_t step_x,
+                                  int32_t canvas_w, int32_t max_src_x,
+                                  uint16_t bpp) {
+  uint8_t px_bytes = s_state.pixel_bytes;
+  if (bpp == 16) {
+    for (int32_t x = 0; x < canvas_w; ++x) {
+      int32_t sx = (int32_t)(acc_x >> BMP_SCALE_FP);
+      acc_x += step_x;
+      if (sx < 0) sx = 0;
+      else if (sx > max_src_x) sx = max_src_x;
+      dst[x] = bmp_decode_16(row + (size_t)sx * 2);
+    }
+  } else {
+    for (int32_t x = 0; x < canvas_w; ++x) {
+      int32_t sx = (int32_t)(acc_x >> BMP_SCALE_FP);
+      acc_x += step_x;
+      if (sx < 0) sx = 0;
+      else if (sx > max_src_x) sx = max_src_x;
+      dst[x] = bmp_decode_24(row + (size_t)sx * px_bytes);
+    }
+  }
   return true;
 }
 
@@ -544,20 +628,19 @@ static bool bmp_render_canvas(void) {
     view_off_y = (draw_h - s_state.viewport_h) / 2 - s_state.pan_y;
   }
 
-  s_state.cached_row = -1;
+  s_state.row_cache_base = 0;
+  s_state.row_cache_count = 0;
 
   int ntiles = s_state.canvas_tiles;
   lv_coord_t tile_h = (s_state.canvas_h + ntiles - 1) / ntiles;
   bool is_1to1 = (s_state.canvas_scale == LV_SCALE_NONE);
-  uint8_t px_bytes = s_state.pixel_bytes;
-  bmp_decode_fn decode = s_state.decode_fn;
+  uint16_t bpp = s_state.meta.bpp;
 
   if (is_1to1) {
     int32_t src_start_x = view_off_x;
     for (int t = 0; t < ntiles; t++) {
       lv_draw_buf_t *draw_buf = s_state.canvas_draw_bufs[t];
       if (!draw_buf) continue;
-      lv_draw_buf_clear(draw_buf, NULL);
       lv_coord_t th = draw_buf->header.h;
 
       for (int32_t y = 0; y < th; ++y) {
@@ -565,22 +648,16 @@ static bool bmp_render_canvas(void) {
         int32_t src_y = global_y + view_off_y;
         if (src_y < 0) src_y = 0;
         if (src_y >= s_state.meta.height) src_y = s_state.meta.height - 1;
-        if (!bmp_load_row(src_y)) return false;
+        const uint8_t *row = bmp_get_row(src_y);
+        if (!row) return false;
 
         uint16_t *dst = (uint16_t *)((uint8_t *)draw_buf->data +
                                       (size_t)y * draw_buf->header.stride);
-        int32_t src_x = src_start_x;
-        for (int32_t x = 0; x < s_state.canvas_w; ++x) {
-          int32_t sx = src_x;
-          if (sx < 0) sx = 0;
-          else if (sx >= s_state.meta.width) sx = s_state.meta.width - 1;
-          dst[x] = decode(s_state.row_buf + (size_t)sx * px_bytes);
-          src_x++;
-        }
+        bmp_render_row_1to1(dst, row, src_start_x, s_state.canvas_w,
+                            s_state.meta.width, bpp);
       }
       lv_draw_buf_flush_cache(draw_buf, NULL);
       if (s_canvases[t]) lv_obj_invalidate(s_canvases[t]);
-      platform_sleep_ms(1);
     }
   } else {
     uint32_t step_x = ((uint64_t)s_state.meta.width << BMP_SCALE_FP) / (uint64_t)draw_w;
@@ -588,7 +665,6 @@ static bool bmp_render_canvas(void) {
     for (int t = 0; t < ntiles; t++) {
       lv_draw_buf_t *draw_buf = s_state.canvas_draw_bufs[t];
       if (!draw_buf) continue;
-      lv_draw_buf_clear(draw_buf, NULL);
       lv_coord_t th = draw_buf->header.h;
 
       for (int32_t y = 0; y < th; ++y) {
@@ -597,23 +673,16 @@ static bool bmp_render_canvas(void) {
         int32_t src_y = ((int64_t)scaled_y * s_state.meta.height) / draw_h;
         if (src_y < 0) src_y = 0;
         if (src_y >= s_state.meta.height) src_y = s_state.meta.height - 1;
-        if (!bmp_load_row(src_y)) return false;
+        const uint8_t *row = bmp_get_row(src_y);
+        if (!row) return false;
 
         uint16_t *dst = (uint16_t *)((uint8_t *)draw_buf->data +
                                       (size_t)y * draw_buf->header.stride);
-        int32_t max_src_x = s_state.meta.width - 1;
-        uint32_t acc_x = acc_x0;
-        for (int32_t x = 0; x < s_state.canvas_w; ++x) {
-          int32_t sx = (int32_t)(acc_x >> BMP_SCALE_FP);
-          acc_x += step_x;
-          if (sx < 0) sx = 0;
-          else if (sx > max_src_x) sx = max_src_x;
-          dst[x] = decode(s_state.row_buf + (size_t)sx * px_bytes);
-        }
+        bmp_render_row_scaled(dst, row, acc_x0, step_x, s_state.canvas_w,
+                              s_state.meta.width - 1, bpp);
       }
       lv_draw_buf_flush_cache(draw_buf, NULL);
       if (s_canvases[t]) lv_obj_invalidate(s_canvases[t]);
-      platform_sleep_ms(1);
     }
   }
   return true;
@@ -651,24 +720,20 @@ static bool bmp_apply_transform(void) {
     }
   }
 
+  bool fit_view = bmp_should_treat_as_fit();
   if (s_state.label_1to1) {
-    if (!bmp_should_treat_as_fit())
+    if (!fit_view)
       lv_obj_remove_flag(s_state.label_1to1, LV_OBJ_FLAG_HIDDEN);
     else
       lv_obj_add_flag(s_state.label_1to1, LV_OBJ_FLAG_HIDDEN);
   }
 
   if (s_state.label_status) {
-    if (bmp_should_treat_as_fit())
+    if (fit_view)
       lv_obj_remove_flag(s_state.label_status, LV_OBJ_FLAG_HIDDEN);
     else
       lv_obj_add_flag(s_state.label_status, LV_OBJ_FLAG_HIDDEN);
   }
-
-  if (s_state.label_1to1)
-    lv_obj_move_foreground(s_state.label_1to1);
-  if (s_state.label_status)
-    lv_obj_move_foreground(s_state.label_status);
 
   return true;
 }
@@ -769,6 +834,7 @@ static bool bmp_open_document(const char *path) {
   bmp_meta_t meta;
   uint8_t *row_buf;
   uint32_t fit_scale;
+  int32_t cache_rows;
 
   file = bmp_fopen_native(path, "rb");
   if (!file)
@@ -778,10 +844,16 @@ static bool bmp_open_document(const char *path) {
     return false;
   }
 
-  row_buf = (uint8_t *)platform_malloc(meta.row_size_bytes);
+  uint32_t row_sz = meta.row_size_bytes;
+  cache_rows = (row_sz > 0) ? (int32_t)((8192u + row_sz - 1u) / row_sz) : 1;
+  if (cache_rows < 1) cache_rows = 1;
+  if (cache_rows > 16) cache_rows = 16;
+  if (cache_rows > meta.height) cache_rows = meta.height;
+
+  row_buf = (uint8_t *)platform_malloc((size_t)row_sz * (size_t)cache_rows);
   if (!row_buf) {
-    platform_log(PLATFORM_LOG_ERROR, TAG, "alloc failed row=%lu",
-                 (unsigned long)meta.row_size_bytes);
+    platform_log(PLATFORM_LOG_ERROR, TAG, "alloc failed row=%lu rows=%d",
+                 (unsigned long)row_sz, (int)cache_rows);
     fclose(file);
     return false;
   }
@@ -806,12 +878,13 @@ static bool bmp_open_document(const char *path) {
   s_state.file = file;
   s_state.row_buf = row_buf;
   s_state.meta = meta;
-  s_state.decode_fn = (meta.bpp == 16) ? bmp_decode_16 : bmp_decode_24;
   s_state.pixel_bytes = (uint8_t)(meta.bpp / 8);
   s_state.canvas_tiles = bmp_tile_count_for_height(LV_MIN(
       bmp_scaled_dim(meta.height, fit_scale), s_state.viewport_h));
   s_state.fit_scale = fit_scale;
-  s_state.cached_row = -1;
+  s_state.row_cache_rows = cache_rows;
+  s_state.row_cache_base = 0;
+  s_state.row_cache_count = 0;
   strncpy(s_state.path, path, sizeof(s_state.path) - 1);
   s_state.path[sizeof(s_state.path) - 1] = '\0';
 

@@ -6,6 +6,7 @@
 typedef struct {
   lv_obj_t *title_label;
   lv_obj_t *battery_label;
+  lv_obj_t *music_label;
 } ui_chrome_t;
 
 /** Y offset where page body content should begin (below the chrome bar). */

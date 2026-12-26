@@ -3,6 +3,8 @@
 #include "ui_settings.h"
 #include "ui_theme.h"
 #include "lvgl.h"
+#include <stdio.h>
+#include <string.h>
 
 typedef enum {
   TEST_SOLID_RED = 0,
@@ -20,51 +22,50 @@ typedef enum {
 static lv_obj_t *s_content;
 static lv_obj_t *s_label;
 static lv_obj_t *s_hint;
+static lv_obj_t *s_fill;
+static lv_obj_t *s_gamut_root;
+static bool s_gamut_built;
 static screen_test_mode_t s_mode;
 static bool s_active;
 
 #define SCREEN_TEST_OVERLAY_H 24
 
+enum {
+  ST_KIND_FILL = 0,
+  ST_KIND_GAMUT,
+};
+
+typedef struct {
+  const char *name;
+  uint8_t kind;
+  uint32_t c1;
+  uint32_t c2;
+  lv_grad_dir_t dir;
+} screen_test_desc_t;
+
+static const screen_test_desc_t s_modes[TEST_COUNT] = {
+    {"Solid Red", ST_KIND_FILL, 0xFF0000, 0, LV_GRAD_DIR_NONE},
+    {"Solid Green", ST_KIND_FILL, 0x00FF00, 0, LV_GRAD_DIR_NONE},
+    {"Solid Blue", ST_KIND_FILL, 0x0000FF, 0, LV_GRAD_DIR_NONE},
+    {"Solid White", ST_KIND_FILL, 0xFFFFFF, 0, LV_GRAD_DIR_NONE},
+    {"Solid Black", ST_KIND_FILL, 0x000000, 0, LV_GRAD_DIR_NONE},
+    {"Gradient H RGB", ST_KIND_FILL, 0xFF0000, 0x0000FF, LV_GRAD_DIR_HOR},
+    {"Gradient V Gray", ST_KIND_FILL, 0x000000, 0xFFFFFF, LV_GRAD_DIR_VER},
+    {"Gradient H Warm", ST_KIND_FILL, 0xFFFF00, 0xFF0066, LV_GRAD_DIR_HOR},
+    {"Full Gamut", ST_KIND_GAMUT, 0, 0, LV_GRAD_DIR_NONE},
+};
+
 static const char *screen_test_mode_name(screen_test_mode_t mode) {
-  switch (mode) {
-  case TEST_SOLID_RED:
-    return "Solid Red";
-  case TEST_SOLID_GREEN:
-    return "Solid Green";
-  case TEST_SOLID_BLUE:
-    return "Solid Blue";
-  case TEST_SOLID_WHITE:
-    return "Solid White";
-  case TEST_SOLID_BLACK:
-    return "Solid Black";
-  case TEST_GRAD_H_RGB:
-    return "Gradient H RGB";
-  case TEST_GRAD_V_GRAY:
-    return "Gradient V Gray";
-  case TEST_GRAD_H_WARM:
-    return "Gradient H Warm";
-  case TEST_GAMUT_FULL:
-    return "Full Gamut";
-  default:
+  if (mode < 0 || mode >= TEST_COUNT)
     return "Test";
-  }
+  return s_modes[mode].name;
 }
 
-static lv_obj_t *screen_test_add_fill(lv_color_t color, bool gradient,
-                                      lv_color_t grad_color,
-                                      lv_grad_dir_t grad_dir) {
+static lv_obj_t *screen_test_create_fill(void) {
   lv_obj_t *fill = lv_obj_create(s_content);
   lv_obj_remove_style_all(fill);
   lv_obj_set_size(fill, LV_PCT(100), LV_PCT(100));
   lv_obj_set_style_bg_opa(fill, LV_OPA_COVER, 0);
-  if (gradient) {
-    lv_obj_set_style_bg_grad_dir(fill, grad_dir, 0);
-    lv_obj_set_style_bg_color(fill, color, 0);
-    lv_obj_set_style_bg_grad_color(fill, grad_color, 0);
-  } else {
-    lv_obj_set_style_bg_grad_dir(fill, LV_GRAD_DIR_NONE, 0);
-    lv_obj_set_style_bg_color(fill, color, 0);
-  }
   return fill;
 }
 
@@ -95,6 +96,7 @@ static void screen_test_add_strip(lv_obj_t *row, lv_color_t color) {
 
 static void screen_test_build_gamut(void) {
   lv_obj_t *root = lv_obj_create(s_content);
+  s_gamut_root = root;
   lv_obj_remove_style_all(root);
   lv_obj_set_size(root, LV_PCT(100), LV_PCT(100));
   lv_obj_set_flex_flow(root, LV_FLEX_FLOW_COLUMN);
@@ -137,51 +139,36 @@ static void screen_test_apply_mode(void) {
   if (!s_content)
     return;
 
-  lv_obj_clean(s_content);
-
-  switch (s_mode) {
-  case TEST_SOLID_RED:
-    screen_test_add_fill(lv_color_hex(0xFF0000), false, lv_color_black(),
-                         LV_GRAD_DIR_NONE);
-    break;
-  case TEST_SOLID_GREEN:
-    screen_test_add_fill(lv_color_hex(0x00FF00), false, lv_color_black(),
-                         LV_GRAD_DIR_NONE);
-    break;
-  case TEST_SOLID_BLUE:
-    screen_test_add_fill(lv_color_hex(0x0000FF), false, lv_color_black(),
-                         LV_GRAD_DIR_NONE);
-    break;
-  case TEST_SOLID_WHITE:
-    screen_test_add_fill(lv_color_hex(0xFFFFFF), false, lv_color_black(),
-                         LV_GRAD_DIR_NONE);
-    break;
-  case TEST_SOLID_BLACK:
-    screen_test_add_fill(lv_color_hex(0x000000), false, lv_color_black(),
-                         LV_GRAD_DIR_NONE);
-    break;
-  case TEST_GRAD_H_RGB:
-    screen_test_add_fill(lv_color_hex(0xFF0000), true, lv_color_hex(0x0000FF),
-                         LV_GRAD_DIR_HOR);
-    break;
-  case TEST_GRAD_V_GRAY:
-    screen_test_add_fill(lv_color_hex(0x000000), true, lv_color_hex(0xFFFFFF),
-                         LV_GRAD_DIR_VER);
-    break;
-  case TEST_GRAD_H_WARM:
-    screen_test_add_fill(lv_color_hex(0xFFFF00), true, lv_color_hex(0xFF0066),
-                         LV_GRAD_DIR_HOR);
-    break;
-  case TEST_GAMUT_FULL:
-    screen_test_build_gamut();
-    break;
-  default:
-    break;
+  const screen_test_desc_t *desc = &s_modes[s_mode];
+  if (desc->kind == ST_KIND_GAMUT) {
+    if (s_fill)
+      lv_obj_add_flag(s_fill, LV_OBJ_FLAG_HIDDEN);
+    if (!s_gamut_built) {
+      screen_test_build_gamut();
+      s_gamut_built = true;
+    }
+    if (s_gamut_root)
+      lv_obj_remove_flag(s_gamut_root, LV_OBJ_FLAG_HIDDEN);
+  } else {
+    if (s_gamut_root)
+      lv_obj_add_flag(s_gamut_root, LV_OBJ_FLAG_HIDDEN);
+    if (!s_fill)
+      s_fill = screen_test_create_fill();
+    lv_obj_remove_flag(s_fill, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_style_bg_color(s_fill, lv_color_hex(desc->c1), 0);
+    lv_obj_set_style_bg_grad_dir(s_fill, desc->dir, 0);
+    if (desc->dir != LV_GRAD_DIR_NONE)
+      lv_obj_set_style_bg_grad_color(s_fill, lv_color_hex(desc->c2), 0);
   }
 
-  if (s_label)
-    lv_label_set_text_fmt(s_label, "%s  %d/%d", screen_test_mode_name(s_mode),
-                          (int)s_mode + 1, TEST_COUNT);
+  if (s_label) {
+    char buf[48];
+    snprintf(buf, sizeof(buf), "%s  %d/%d", screen_test_mode_name(s_mode),
+             (int)s_mode + 1, TEST_COUNT);
+    const char *cur = lv_label_get_text(s_label);
+    if (!cur || strcmp(cur, buf) != 0)
+      lv_label_set_text(s_label, buf);
+  }
 }
 
 static void screen_test_set_overlay_style(bool dark_bar) {
@@ -213,6 +200,9 @@ void ui_screen_test_open(void) {
 
   s_mode = TEST_SOLID_RED;
   s_active = true;
+  s_fill = NULL;
+  s_gamut_root = NULL;
+  s_gamut_built = false;
 
   lv_group_remove_all_objs(g_ui.input_group);
   ui_settings_detach_ui();
@@ -254,6 +244,9 @@ void ui_screen_test_close(void) {
   s_content = NULL;
   s_label = NULL;
   s_hint = NULL;
+  s_fill = NULL;
+  s_gamut_root = NULL;
+  s_gamut_built = false;
   s_active = false;
   ui_settings_create();
 }
@@ -272,5 +265,4 @@ void ui_screen_test_on_key(bool left, bool right) {
     return;
 
   screen_test_apply_mode();
-  screen_test_update_overlay();
 }

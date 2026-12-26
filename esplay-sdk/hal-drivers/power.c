@@ -6,6 +6,7 @@
 #include "esp_sleep.h"
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "gamepad.h"
 
 // New ADC headers for 5.x
@@ -17,8 +18,12 @@ static const char *TAG = "power";
 
 static bool input_battery_initialized = false;
 static float adc_value = 0.0f;
-static float forced_adc_value = 0.0f;
-static bool battery_monitor_enabled = true;
+static volatile float forced_adc_value = 0.0f;
+static volatile bool battery_monitor_enabled = true;
+
+static battery_state s_cached_battery;
+static TickType_t s_cached_tick;
+static volatile bool s_cached_valid = false;
 
 // ADC Handles for 5.5.1
 static adc_oneshot_unit_handle_t adc1_handle;
@@ -104,7 +109,7 @@ static void battery_monitor_task(void *pvParameters) {
         }
       }
     }
-    vTaskDelay(pdMS_TO_TICKS(500));
+    vTaskDelay(pdMS_TO_TICKS(1000));
   }
 }
 
@@ -153,30 +158,50 @@ void battery_level_init() {
   }
 
   input_battery_initialized = true;
-  xTaskCreatePinnedToCore(&battery_monitor_task, "bat_task", 2560, NULL, 5,
+  xTaskCreatePinnedToCore(&battery_monitor_task, "bat_task", 3072, NULL, 5,
                           NULL, 1);
 }
 
 void battery_level_read(battery_state *out_state) {
-  if (!input_battery_initialized)
+  if (!input_battery_initialized || !out_state)
     return;
 
-  const int sampleCount = 8;
+  TickType_t now = xTaskGetTickCount();
+  if (s_cached_valid &&
+      (TickType_t)(now - s_cached_tick) < pdMS_TO_TICKS(1000)) {
+    *out_state = s_cached_battery;
+    return;
+  }
+
+  const int sampleCount = 4;
   int total_voltage_mv = 0;
+  int valid_samples = 0;
 
   for (int i = 0; i < sampleCount; ++i) {
-    int raw, voltage_mv;
-    adc_oneshot_read(adc1_handle, ADC_PIN, &raw);
+    int raw = 0, voltage_mv = 0;
+    if (adc_oneshot_read(adc1_handle, ADC_PIN, &raw) != ESP_OK)
+      continue;
 
     if (do_calibration) {
-      adc_cali_raw_to_voltage(adc1_cali_handle, raw, &voltage_mv);
+      if (adc_cali_raw_to_voltage(adc1_cali_handle, raw, &voltage_mv) != ESP_OK)
+        continue;
     } else {
       voltage_mv = (raw * 3300) / 4095;
     }
     total_voltage_mv += voltage_mv;
+    valid_samples++;
   }
 
-  float adcSample = (total_voltage_mv / (float)sampleCount) / 1000.0f;
+  if (valid_samples == 0) {
+    if (s_cached_valid)
+      *out_state = s_cached_battery;
+    else
+      *out_state = (battery_state){0};
+    return;
+  }
+
+  float adcSample =
+      (total_voltage_mv / (float)valid_samples) / 1000.0f;
 
   // Rolling average filter
   if (adc_value == 0.0f)
@@ -191,16 +216,21 @@ void battery_level_read(battery_state *out_state) {
   const float FullVoltage = 4.1f;
   const float EmptyVoltage = 3.4f;
 
-  out_state->millivolts = (int)(Vs * 1000);
-  out_state->percentage =
+  battery_state result = {0};
+  result.millivolts = (int)(Vs * 1000);
+  result.percentage =
       (int)((Vs - EmptyVoltage) / (FullVoltage - EmptyVoltage) * 100.0f);
 
-  if (out_state->percentage > 100)
-    out_state->percentage = 100;
-  if (out_state->percentage < 0)
-    out_state->percentage = 0;
+  if (result.percentage > 100)
+    result.percentage = 100;
+  if (result.percentage < 0)
+    result.percentage = 0;
 
-  out_state->state = getChargeStatus();
+  result.state = getChargeStatus();
+  s_cached_battery = result;
+  s_cached_tick = now;
+  s_cached_valid = true;
+  *out_state = result;
 }
 
 void battery_level_force_voltage(float volts) { forced_adc_value = volts; }

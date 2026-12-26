@@ -16,6 +16,7 @@
 
 #include <stdio.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
@@ -58,6 +59,15 @@ typedef struct {
   int cur_page;
   bool index_complete;
   int index_last_logged_pages;
+  uint8_t *win_buf;
+  size_t win_off;
+  size_t win_len;
+  bool win_eof;
+  char *text_buf;
+  size_t text_cap;
+  int cached_page;
+  char *page_cache;
+  size_t page_cache_cap;
 } text_doc_t;
 
 static text_doc_t s_doc;
@@ -75,24 +85,13 @@ static lv_coord_t s_page_h;
 
 /* ------------------------------------------------------------------ common */
 
-static void *pmalloc(size_t n) {
-  return platform_malloc(n);
-}
-
 static void pfree(void *p) {
   platform_free(p);
 }
 
 static void *prealloc(void *p, size_t old_n, size_t new_n) {
-  void *n = platform_malloc(new_n);
-  if (!n)
-    return NULL;
-  if (p && old_n) {
-    size_t c = (old_n < new_n) ? old_n : new_n;
-    memcpy(n, p, c);
-  }
-  platform_free(p);
-  return n;
+  (void)old_n;
+  return realloc(p, new_n);
 }
 
 static void text_copy_path(char *dst, size_t dst_sz, const char *src) {
@@ -307,36 +306,24 @@ static text_encoding_t text_detect_encoding_sample(const uint8_t *s, size_t len,
 }
 
 typedef struct {
-  char *text;
-  uint16_t *raw_after;
+  const char *text;
   size_t len;
   bool eof;
 } text_chunk_t;
 
-static void text_chunk_free(text_chunk_t *chunk) {
-  if (!chunk)
-    return;
-  pfree(chunk->text);
-  pfree(chunk->raw_after);
-  memset(chunk, 0, sizeof(*chunk));
-}
-
-static bool text_decode_raw(text_encoding_t enc, const uint8_t *raw,
-                            size_t raw_len, size_t file_start,
-                            text_chunk_t *out) {
-  size_t cap = (enc == TEXT_ENC_GB2312) ? (raw_len * 3 + 1) : (raw_len + 1);
-  out->text = pmalloc(cap + 1);
-  out->raw_after = pmalloc((cap + 1) * sizeof(uint16_t));
-  if (!out->text || !out->raw_after) {
-    pfree(out->text);
-    pfree(out->raw_after);
-    out->text = NULL;
-    out->raw_after = NULL;
-    return false;
+static bool text_decode_raw(text_doc_t *doc, const uint8_t *raw,
+                            size_t raw_len, bool eof, text_chunk_t *out) {
+  size_t cap = (doc->encoding == TEXT_ENC_GB2312) ? (raw_len * 3 + 1)
+                                                 : (raw_len + 1);
+  if (cap + 1 > doc->text_cap) {
+    char *nb = (char *)prealloc(doc->text_buf, doc->text_cap, cap + 1);
+    if (!nb)
+      return false;
+    doc->text_buf = nb;
+    doc->text_cap = cap + 1;
   }
-
+  char *text = doc->text_buf;
   size_t o = 0;
-  out->raw_after[0] = 0;
 
   for (size_t i = 0; i < raw_len;) {
     uint32_t cp = 0;
@@ -344,7 +331,7 @@ static bool text_decode_raw(text_encoding_t enc, const uint8_t *raw,
     char enc_buf[4];
     size_t enc_len = 0;
 
-    if (enc == TEXT_ENC_UTF8) {
+    if (doc->encoding == TEXT_ENC_UTF8) {
       if (!utf8_decode_one(&raw[i], raw_len - i, &src_adv, &cp)) {
         if (i + 4 >= raw_len)
           break;
@@ -368,16 +355,55 @@ static bool text_decode_raw(text_encoding_t enc, const uint8_t *raw,
     if (o + enc_len > cap)
       break;
 
-    for (size_t j = 0; j < enc_len; j++) {
-      out->text[o++] = enc_buf[j];
-      out->raw_after[o] = (uint16_t)(i + src_adv);
-    }
+    for (size_t j = 0; j < enc_len; j++)
+      text[o++] = enc_buf[j];
     i += src_adv;
   }
 
-  out->text[o] = '\0';
+  text[o] = '\0';
+  out->text = text;
   out->len = o;
+  out->eof = eof;
   return true;
+}
+
+/* Map a UTF-8 output byte length back to raw byte offset in the window. */
+static size_t text_raw_offset_for_len(text_encoding_t enc,
+                                      const uint8_t *raw, size_t raw_len,
+                                      size_t target_len) {
+  if (target_len == 0)
+    return 0;
+  size_t o = 0;
+  size_t i = 0;
+  while (i < raw_len) {
+    uint32_t cp = 0;
+    size_t src_adv = 1;
+    if (enc == TEXT_ENC_UTF8) {
+      if (!utf8_decode_one(&raw[i], raw_len - i, &src_adv, &cp)) {
+        if (i + 4 >= raw_len)
+          break;
+        cp = '?';
+        src_adv = 1;
+      }
+    } else if (raw[i] < 0x80) {
+      cp = raw[i];
+      src_adv = 1;
+    } else if (gb2312_pair(&raw[i], raw_len - i, &cp)) {
+      src_adv = 2;
+    } else {
+      cp = '?';
+      src_adv = 1;
+    }
+    if (cp == '\r')
+      cp = '\n';
+    char tmp[4];
+    size_t enc_len = utf8_encode(cp, tmp);
+    o += enc_len;
+    i += src_adv;
+    if (o >= target_len)
+      return i;
+  }
+  return i;
 }
 
 /* ------------------------------------------------------------------ doc */
@@ -386,13 +412,17 @@ static void text_doc_free(text_doc_t *doc) {
   if (doc->file)
     fclose(doc->file);
   pfree(doc->page_off);
+  pfree(doc->win_buf);
+  pfree(doc->text_buf);
+  pfree(doc->page_cache);
   memset(doc, 0, sizeof(*doc));
+  doc->cached_page = -1;
 }
 
 static bool text_doc_ensure_offset_cap(text_doc_t *doc, int need_count) {
   if (need_count > doc->page_cap) {
     int old_cap = doc->page_cap;
-    int new_cap = old_cap ? old_cap * 2 : 128;
+    int new_cap = old_cap ? old_cap * 2 : 64;
     while (new_cap < need_count)
       new_cap *= 2;
     uint32_t *n =
@@ -406,44 +436,41 @@ static bool text_doc_ensure_offset_cap(text_doc_t *doc, int need_count) {
   return true;
 }
 
-static bool text_read_raw(const text_doc_t *doc, size_t off, size_t max_len,
-                          uint8_t *buf, size_t *out_len, bool *out_eof) {
-  if (!doc->file)
+static bool text_doc_get_window(text_doc_t *doc, size_t off,
+                                size_t min_avail, const uint8_t **out_ptr,
+                                size_t *out_len, bool *out_eof) {
+  if (!doc->file || !doc->win_buf)
     return false;
+  if (off >= doc->file_size) {
+    *out_ptr = doc->win_buf;
+    *out_len = 0;
+    *out_eof = true;
+    return true;
+  }
 
+  if (off >= doc->win_off && off < doc->win_off + doc->win_len) {
+    size_t skip = off - doc->win_off;
+    size_t avail = doc->win_len - skip;
+    if (avail >= min_avail || doc->win_eof) {
+      *out_ptr = doc->win_buf + skip;
+      *out_len = avail;
+      *out_eof = doc->win_eof;
+      return true;
+    }
+  }
+
+  size_t remain = doc->file_size - off;
+  size_t want = remain < TEXT_DECODE_WINDOW ? remain : TEXT_DECODE_WINDOW;
   if (fseek(doc->file, (long)off, SEEK_SET) != 0)
     return false;
-
-  size_t remain = doc->file_size > off ? doc->file_size - off : 0;
-  size_t want = remain < max_len ? remain : max_len;
-  size_t n = fread(buf, 1, want, doc->file);
-
+  size_t n = fread(doc->win_buf, 1, want, doc->file);
+  doc->win_off = off;
+  doc->win_len = n;
+  doc->win_eof = (off + n) >= doc->file_size;
+  *out_ptr = doc->win_buf;
   *out_len = n;
-  *out_eof = (off + n) >= doc->file_size;
-  return n > 0 || *out_eof;
-}
-
-static bool text_decode_at(const text_doc_t *doc, size_t off, size_t max_len,
-                           text_chunk_t *chunk) {
-  uint8_t *raw = pmalloc(TEXT_DECODE_WINDOW);
-  size_t raw_len = 0;
-  bool eof = false;
-  size_t want = max_len < TEXT_DECODE_WINDOW ? max_len : TEXT_DECODE_WINDOW;
-
-  memset(chunk, 0, sizeof(*chunk));
-  if (!raw)
-    return false;
-  if (!text_read_raw(doc, off, want, raw, &raw_len, &eof)) {
-    pfree(raw);
-    return false;
-  }
-  if (!text_decode_raw(doc->encoding, raw, raw_len, off, chunk)) {
-    pfree(raw);
-    return false;
-  }
-  pfree(raw);
-  chunk->eof = eof;
-  return true;
+  *out_eof = doc->win_eof;
+  return n > 0 || doc->win_eof;
 }
 
 static int text_max_lines(lv_coord_t max_h) {
@@ -453,7 +480,7 @@ static int text_max_lines(lv_coord_t max_h) {
   return max_lines < 1 ? 1 : max_lines;
 }
 
-static bool text_next_page_offset(const text_doc_t *doc, size_t start,
+static bool text_next_page_offset(text_doc_t *doc, size_t start,
                                   lv_coord_t max_w, lv_coord_t max_h,
                                   size_t *out_next) {
   if (start >= doc->file_size) {
@@ -461,11 +488,19 @@ static bool text_next_page_offset(const text_doc_t *doc, size_t start,
     return true;
   }
 
+  const uint8_t *raw = NULL;
+  size_t raw_len = 0;
+  bool eof = false;
+  if (!text_doc_get_window(doc, start, 1024, &raw, &raw_len, &eof) ||
+      raw_len == 0) {
+    *out_next = doc->file_size;
+    return true;
+  }
+
   text_chunk_t chunk;
-  if (!text_decode_at(doc, start, TEXT_DECODE_WINDOW, &chunk))
+  if (!text_decode_raw(doc, raw, raw_len, eof, &chunk))
     return false;
   if (chunk.len == 0) {
-    text_chunk_free(&chunk);
     *out_next = doc->file_size;
     return true;
   }
@@ -496,20 +531,14 @@ static bool text_next_page_offset(const text_doc_t *doc, size_t start,
     }
   }
 
-  uint16_t raw_adv = 0;
-  if (pos >= chunk.len && !chunk.eof)
-    raw_adv = chunk.raw_after[chunk.len];
-  else
-    raw_adv = chunk.raw_after[pos < chunk.len ? pos : chunk.len];
-
-  *out_next = start + (size_t)raw_adv;
+  size_t raw_adv = text_raw_offset_for_len(doc->encoding, raw, raw_len, pos);
+  *out_next = start + raw_adv;
 
   if (*out_next <= start)
     *out_next = start + 1;
   if (*out_next > doc->file_size)
     *out_next = doc->file_size;
 
-  text_chunk_free(&chunk);
   return true;
 }
 
@@ -568,50 +597,66 @@ static bool text_build_page_index(text_doc_t *doc, lv_coord_t max_w,
   return doc->page_count > 0;
 }
 
-static bool text_decode_page(const text_doc_t *doc, int page, text_chunk_t *out) {
+static bool text_decode_page(text_doc_t *doc, int page, text_chunk_t *out) {
   size_t start = doc->page_off[page];
   size_t end = doc->page_off[page + 1];
-  if (end < start)
+  if (end <= start)
     return false;
+  if (end > doc->file_size)
+    end = doc->file_size;
 
-  uint8_t *raw = pmalloc(TEXT_DECODE_WINDOW);
+  size_t need = end - start;
+  if (need > TEXT_DECODE_WINDOW)
+    need = TEXT_DECODE_WINDOW;
+
+  const uint8_t *raw = NULL;
   size_t raw_len = 0;
   bool eof = false;
-  if (!raw)
+  if (!text_doc_get_window(doc, start, need, &raw, &raw_len, &eof))
     return false;
-  if (!text_read_raw(doc, start, end - start, raw, &raw_len, &eof)) {
-    pfree(raw);
+  if (raw_len > need)
+    raw_len = need;
+  if (raw_len == 0)
     return false;
-  }
-  (void)eof;
-  bool ok = text_decode_raw(doc->encoding, raw, raw_len, start, out);
-  pfree(raw);
-  return ok;
+  return text_decode_raw(doc, raw, raw_len, (start + raw_len) >= doc->file_size,
+                         out);
 }
 
-static void text_update_status_label(void) {
-  if (s_status_label) {
-    char size_buf[16];
-    text_format_size(size_buf, sizeof(size_buf), s_doc.file_size);
-    if (s_doc.index_complete) {
-      int pct =
-          (s_doc.page_count > 1) ? (s_doc.cur_page * 100 / (s_doc.page_count - 1))
-                                 : 0;
-      lv_label_set_text_fmt(s_status_label, "%s  %d/%d  %d%%  %s",
-                            text_encoding_name(s_doc.encoding),
-                            s_doc.cur_page + 1, s_doc.page_count, pct, size_buf);
-    } else {
-      int idx_pct =
-          (s_doc.file_size > 0)
-              ? (int)(((uint64_t)s_doc.page_off[s_doc.page_count] * 100ULL) /
-                      (uint64_t)s_doc.file_size)
-              : 0;
-      lv_label_set_text_fmt(s_status_label, "%s  %d/%d+  idx %d%%  %s",
-                            text_encoding_name(s_doc.encoding),
-                            s_doc.cur_page + 1, s_doc.page_count, idx_pct,
-                            size_buf);
-    }
+static char s_status_cache[96];
+static uint32_t s_status_last_ms;
+
+static void text_update_status_label(bool force) {
+  if (!s_status_label)
+    return;
+  uint32_t now = platform_millis();
+  if (!force && (uint32_t)(now - s_status_last_ms) < 200)
+    return;
+
+  char buf[96];
+  char size_buf[16];
+  text_format_size(size_buf, sizeof(size_buf), s_doc.file_size);
+  if (s_doc.index_complete) {
+    int pct =
+        (s_doc.page_count > 1) ? (s_doc.cur_page * 100 / (s_doc.page_count - 1))
+                               : 0;
+    snprintf(buf, sizeof(buf), "%s  %d/%d  %d%%  %s",
+             text_encoding_name(s_doc.encoding), s_doc.cur_page + 1,
+             s_doc.page_count, pct, size_buf);
+  } else {
+    int idx_pct =
+        (s_doc.file_size > 0)
+            ? (int)(((uint64_t)s_doc.page_off[s_doc.page_count] * 100ULL) /
+                    (uint64_t)s_doc.file_size)
+            : 0;
+    snprintf(buf, sizeof(buf), "%s  %d/%d+  idx %d%%  %s",
+             text_encoding_name(s_doc.encoding), s_doc.cur_page + 1,
+             s_doc.page_count, idx_pct, size_buf);
   }
+  if (strcmp(buf, s_status_cache) == 0)
+    return;
+  strlcpy(s_status_cache, buf, sizeof(s_status_cache));
+  s_status_last_ms = now;
+  lv_label_set_text(s_status_label, buf);
 }
 
 static void text_show_page(void) {
@@ -620,41 +665,55 @@ static void text_show_page(void) {
   if (s_doc.cur_page < 0) s_doc.cur_page = 0;
   if (s_doc.cur_page >= s_doc.page_count) s_doc.cur_page = s_doc.page_count - 1;
 
-  text_chunk_t page;
-  if (text_decode_page(&s_doc, s_doc.cur_page, &page)) {
-    lv_label_set_text(s_body_label, page.text);
-    text_chunk_free(&page);
+  bool have = false;
+  if (s_doc.cached_page == s_doc.cur_page && s_doc.page_cache) {
+    have = true;
   } else {
-    lv_label_set_text(s_body_label, "(read error)");
+    text_chunk_t page;
+    if (text_decode_page(&s_doc, s_doc.cur_page, &page)) {
+      if (page.len + 1 > s_doc.page_cache_cap) {
+        char *nb = (char *)prealloc(s_doc.page_cache, s_doc.page_cache_cap,
+                                    page.len + 1);
+        if (nb) {
+          s_doc.page_cache = nb;
+          s_doc.page_cache_cap = page.len + 1;
+        }
+      }
+      if (s_doc.page_cache && s_doc.page_cache_cap >= page.len + 1) {
+        memcpy(s_doc.page_cache, page.text, page.len);
+        s_doc.page_cache[page.len] = '\0';
+        s_doc.cached_page = s_doc.cur_page;
+        have = true;
+      } else {
+        lv_label_set_text(s_body_label, page.text);
+        have = false;
+      }
+    } else {
+      s_doc.cached_page = -1;
+      lv_label_set_text(s_body_label, "(read error)");
+    }
   }
+  if (have)
+    lv_label_set_text(s_body_label, s_doc.page_cache);
 
-  text_update_status_label();
+  text_update_status_label(true);
 }
 
 static bool preview_text_can_open(const char *path) {
   const char *base = fm_base_name(path);
   if (fm_is_playable_audio_filename(base)) return false;
+  const char *dot = strrchr(path, '.');
+  if (!dot) return false;
   static const char *exts[] = { ".txt", ".text", ".md", ".json", ".xml", ".yaml", ".yml", ".ini", ".cfg", ".log", ".c", ".h", ".cpp", ".hpp", ".py", ".js", ".ts", ".sh", ".cmake", ".csv", ".html", ".htm", ".css", ".lrc", ".nfo" };
   for (size_t i = 0; i < sizeof(exts) / sizeof(exts[0]); i++) {
-    const char *dot = strrchr(path, '.');
-    if (dot && strcasecmp(dot, exts[i]) == 0) return true;
+    if (strcasecmp(dot, exts[i]) == 0) return true;
   }
-#ifdef TARGET_SIM
-  bool is_dir = false;
-  bool is_reg = false;
-  unsigned long size = 0;
-  unsigned long winerr = 0;
-  if (!sim_path_get_info_utf8(path, &is_dir, &is_reg, &size, &winerr))
-    return false;
-  return is_reg && size > 0;
-#else
-  struct stat st;
-  return (stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0);
-#endif
+  return false;
 }
 
 static bool preview_text_load(const char *path, text_doc_t *doc, lv_coord_t w, lv_coord_t h) {
   memset(doc, 0, sizeof(*doc));
+  doc->cached_page = -1;
   text_copy_path(doc->path, sizeof(doc->path), path);
   if (!text_get_file_size(path, &doc->file_size))
     return false;
@@ -663,23 +722,42 @@ static bool preview_text_load(const char *path, text_doc_t *doc, lv_coord_t w, l
   if (!doc->file)
     return false;
 
-  uint8_t *sample = pmalloc(TEXT_DETECT_SAMPLE);
-  if (!sample) {
+  doc->win_buf = (uint8_t *)platform_malloc_prefer_psram(TEXT_DECODE_WINDOW);
+  if (!doc->win_buf) {
     text_doc_free(doc);
     return false;
   }
-  size_t sample_len = fread(sample, 1, TEXT_DETECT_SAMPLE, doc->file);
+  size_t sample_len = fread(doc->win_buf, 1, TEXT_DETECT_SAMPLE, doc->file);
+  doc->win_off = 0;
+  doc->win_len = sample_len;
+  doc->win_eof = (sample_len >= doc->file_size);
 
   doc->encoding =
-      text_detect_encoding_sample(sample, sample_len, &doc->bom_skip);
-  pfree(sample);
+      text_detect_encoding_sample(doc->win_buf, sample_len, &doc->bom_skip);
+  size_t text_cap = (doc->encoding == TEXT_ENC_GB2312)
+                        ? (TEXT_DECODE_WINDOW * 3 + 2)
+                        : (TEXT_DECODE_WINDOW + 2);
+  doc->text_buf = (char *)platform_malloc_prefer_psram(text_cap);
+  if (!doc->text_buf) {
+    text_doc_free(doc);
+    return false;
+  }
+  doc->text_cap = text_cap;
   doc->cur_page = 0;
   doc->index_complete = false;
   doc->index_last_logged_pages = 0;
-  platform_log(PLATFORM_LOG_INFO, TAG,
+  platform_log(PLATFORM_LOG_DEBUG, TAG,
                "load %s size=%zu encoding=%s bom_skip=%zu heap=%u", path,
                doc->file_size, text_encoding_name(doc->encoding), doc->bom_skip,
                (unsigned)platform_free_heap());
+
+  int est_pages = (int)(doc->file_size / 1024) + 8;
+  if (est_pages < 16) est_pages = 16;
+  if (est_pages > 1024) est_pages = 1024;
+  if (!text_doc_ensure_offset_cap(doc, est_pages)) {
+    text_doc_free(doc);
+    return false;
+  }
 
   if (!text_build_page_index(doc, w, h, TEXT_INDEX_INITIAL_PAGES,
                              TEXT_INDEX_INITIAL_BUDGET_MS)) {
@@ -733,7 +811,7 @@ static void text_change_page(int delta) {
   if (next < 0) next = 0;
   if (next >= s_doc.page_count) next = s_doc.page_count - 1;
   if (next != s_doc.cur_page) { s_doc.cur_page = next; text_show_page(); }
-  else text_update_status_label();
+  else text_update_status_label(true);
 }
 
 static void preview_text_page_hold_tick(const input_gamepad_state *gp) {
@@ -767,7 +845,7 @@ static void preview_text_on_timer(void) {
     return;
 
   if (s_doc.page_count != old_count || s_doc.index_complete)
-    text_update_status_label();
+    text_update_status_label(s_doc.index_complete);
 }
 
 static bool preview_text_open(const char *path, preview_open_args_t *args) {
@@ -781,6 +859,8 @@ static bool preview_text_open(const char *path, preview_open_args_t *args) {
     return false;
   }
   text_doc_free(&s_doc); s_doc = pending;
+  s_status_cache[0] = '\0';
+  s_status_last_ms = 0;
   ui_chrome_detach(&s_chrome); lv_obj_clean(args->screen); ui_theme_apply_screen(args->screen);
   s_chrome = ui_chrome_create(args->screen, fm_base_name(path));
   s_body_label = lv_label_create(args->screen);

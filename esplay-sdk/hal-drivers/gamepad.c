@@ -59,15 +59,19 @@ static void i2c_master_driver_initialize() {
 /**
  * @brief Read keypad state via I2C
  */
+static uint8_t s_last_i2c_data = 0xFF;
+
 static uint8_t i2c_keypad_read() {
   uint8_t data = 0xFF; // Default high (unpressed)
   if (!dev_handle)
     return data;
 
-  esp_err_t err = i2c_master_receive(dev_handle, &data, 1, 50);
+  esp_err_t err = i2c_master_receive(dev_handle, &data, 1, 10);
   if (err != ESP_OK) {
     ESP_LOGD(TAG, "I2C read failed: %s", esp_err_to_name(err));
+    return s_last_i2c_data;
   }
+  s_last_i2c_data = data;
   return data;
 }
 
@@ -186,10 +190,12 @@ void gamepad_init() {
   i2c_master_driver_initialize();
 
   // 3. Initialize GPIOs
+  // GPIO34/35/36 are input-only pads on ESP32 (no internal pull-ups);
+  // external bias resistors are used on the board. Avoid GPIO driver errors.
   gpio_config_t btn_config = {
       .intr_type = GPIO_INTR_DISABLE,
       .mode = GPIO_MODE_INPUT,
-      .pull_up_en = GPIO_PULLUP_ENABLE,
+      .pull_up_en = GPIO_PULLUP_DISABLE,
       .pull_down_en = GPIO_PULLDOWN_DISABLE,
       .pin_bit_mask = ((1ULL << L_BTN) | (1ULL << R_BTN) | (1ULL << MENU))};
 
@@ -211,7 +217,8 @@ void gamepad_init() {
 
 void input_gamepad_terminate() {
   input_task_is_running = false;
-  vTaskDelay(pdMS_TO_TICKS(100)); // Allow task to exit
+  for (int i = 0; i < 20 && input_task_is_running; i++)
+    vTaskDelay(pdMS_TO_TICKS(10));
 
   if (dev_handle) {
     i2c_master_bus_rm_device(dev_handle);

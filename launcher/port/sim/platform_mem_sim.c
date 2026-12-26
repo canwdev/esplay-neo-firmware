@@ -11,6 +11,10 @@ void *platform_malloc(size_t size) {
   return malloc(size);
 }
 
+void *platform_malloc_prefer_psram(size_t size) {
+  return malloc(size);
+}
+
 void platform_free(void *ptr) {
   free(ptr);
 }

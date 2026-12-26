@@ -39,4 +39,7 @@ void ui_backlight_toggle(void);
  */
 void ui_backlight_set_timeout(int32_t seconds);
 
+/** Update cached brightness without touching NVS (settings UI only). */
+void ui_backlight_set_brightness_cache(uint8_t pct);
+
 #endif

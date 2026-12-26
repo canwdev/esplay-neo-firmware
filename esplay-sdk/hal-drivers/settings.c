@@ -11,10 +11,12 @@
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
+#include "esp_timer.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 #include <assert.h>
 #include <limits.h>
+#include <stdbool.h>
 #include <string.h>
 
 /*********************
@@ -36,6 +38,16 @@ typedef enum {
  **********************/
 static nvs_handle_t handle; // Handle type changed to nvs_handle_t in modern IDF
 
+#define SETTINGS_COMMIT_DELAY_MS 800
+#define SETTINGS_STR_CACHE_MAX   320
+
+static int32_t s_int_cache[SettingMax];
+static bool s_int_cache_valid[SettingMax];
+static char s_last_str[SETTINGS_STR_CACHE_MAX];
+static int s_last_str_setting = -1;
+static bool s_dirty;
+static esp_timer_handle_t s_commit_timer;
+
 static KeyType settings_types[SettingMax] = {
     TypeInt, TypeInt, TypeInt, TypeStr, TypeInt, TypeInt,
     TypeInt, TypeInt, TypeInt, TypeInt, TypeStr, TypeInt};
@@ -52,6 +64,27 @@ static const char *settings_keys[SettingMax] = {
 /**
  * @brief Initialize NVS settings
  */
+static void settings_commit_timer_cb(void *arg) {
+  (void)arg;
+  settings_flush();
+}
+
+void settings_flush(void) {
+  if (!s_dirty)
+    return;
+  if (nvs_commit(handle) == ESP_OK)
+    s_dirty = false;
+}
+
+static void settings_mark_dirty(void) {
+  s_dirty = true;
+  if (!s_commit_timer)
+    return;
+  esp_timer_stop(s_commit_timer);
+  esp_timer_start_once(s_commit_timer,
+                       (uint64_t)SETTINGS_COMMIT_DELAY_MS * 1000ULL);
+}
+
 int settings_init(void) {
   esp_err_t err = nvs_flash_init();
   if (err == ESP_ERR_NVS_NO_FREE_PAGES ||
@@ -71,10 +104,30 @@ int settings_init(void) {
     return -1;
   }
 
+  memset(s_int_cache_valid, 0, sizeof(s_int_cache_valid));
+  s_dirty = false;
+  s_last_str_setting = -1;
+
+  if (!s_commit_timer) {
+    const esp_timer_create_args_t args = {
+        .callback = settings_commit_timer_cb,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "settings_commit",
+    };
+    if (esp_timer_create(&args, &s_commit_timer) != ESP_OK)
+      s_commit_timer = NULL;
+  }
+
   return 0;
 }
 
 void settings_deinit(void) {
+  if (s_commit_timer) {
+    esp_timer_stop(s_commit_timer);
+    esp_timer_delete(s_commit_timer);
+    s_commit_timer = NULL;
+  }
+  settings_flush();
   nvs_close(handle);
   nvs_flash_deinit();
 }
@@ -86,17 +139,31 @@ int settings_load(Setting setting, int32_t *value_out) {
   esp_err_t err = nvs_get_i32(handle, settings_keys[setting], value_out);
   if (err == ESP_ERR_NVS_NOT_FOUND)
     return -1;
-  return (err == ESP_OK) ? 0 : -1;
+  if (err != ESP_OK)
+    return -1;
+  s_int_cache[setting] = *value_out;
+  s_int_cache_valid[setting] = true;
+  return 0;
 }
 
 int settings_save(Setting setting, int32_t value) {
   assert(setting < SettingMax && setting >= 0);
   assert(settings_types[setting] == TypeInt);
 
+  if (s_int_cache_valid[setting] && s_int_cache[setting] == value)
+    return 0;
+
   esp_err_t err = nvs_set_i32(handle, settings_keys[setting], value);
   if (err != ESP_OK)
     return -1;
 
+  s_int_cache[setting] = value;
+  s_int_cache_valid[setting] = true;
+
+  if (s_commit_timer) {
+    settings_mark_dirty();
+    return 0;
+  }
   return (nvs_commit(handle) == ESP_OK) ? 0 : -1;
 }
 
@@ -126,10 +193,24 @@ int settings_save_str(Setting setting, const char *value) {
   assert(setting < SettingMax && setting >= 0);
   assert(settings_types[setting] == TypeStr);
 
+  if (!value)
+    return -1;
+  if (setting == s_last_str_setting && strcmp(s_last_str, value) == 0)
+    return 0;
+
   esp_err_t err = nvs_set_str(handle, settings_keys[setting], value);
   if (err != ESP_OK)
     return -1;
 
+  if (setting == SettingMusicSessionPath && strlen(value) < sizeof(s_last_str)) {
+    strcpy(s_last_str, value);
+    s_last_str_setting = setting;
+  }
+
+  if (s_commit_timer) {
+    settings_mark_dirty();
+    return 0;
+  }
   return (nvs_commit(handle) == ESP_OK) ? 0 : -1;
 }
 

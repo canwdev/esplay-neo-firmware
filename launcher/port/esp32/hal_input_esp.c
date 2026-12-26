@@ -1,4 +1,5 @@
 #include "hal_input.h"
+#include "gamepad.h"
 
 void hal_input_init(void) {
   gamepad_init();

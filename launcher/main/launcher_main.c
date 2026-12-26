@@ -4,17 +4,16 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "gamepad.h"
 #include "hal_audio.h"
+#include "hal_display.h"
+#include "hal_input.h"
+#include "hal_power.h"
+#include "hal_settings.h"
 #include "hal_storage.h"
 #include "input_bridge.h"
+#include "platform_mem.h"
 #include "preview_audio.h"
-#include "lcd.h"
 #include "lvgl.h"
-#include "nvs_flash.h"
-#include "power.h"
-#include "sdcard.h"
-#include "settings.h"
 #include "ui_app.h"
 #include "ui_home.h"
 #include "ui_chrome.h"
@@ -26,8 +25,6 @@
 static const char *TAG = "launcher";
 
 ui_state_t g_ui = {0};
-
-static esp_lcd_panel_handle_t panel_handle;
 
 #ifdef __GNUC__
 __attribute__((weak)) void app_init(void) {
@@ -43,14 +40,12 @@ void app_tick(void) {
 }
 #endif
 
-#define LVGL_TICK_PERIOD_MS           5
-#define MAIN_LOOP_MAX_DELAY_ACTIVE_MS 10
-#define MAIN_LOOP_MAX_DELAY_DIMMED_MS 50
+#define LVGL_TICK_PERIOD_MS           10
+#define MAIN_LOOP_MAX_DELAY_ACTIVE_MS 50
+#define MAIN_LOOP_MAX_DELAY_DIMMED_MS 100
 
 void lvgl_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map) {
-  lv_draw_sw_rgb565_swap(px_map, lv_area_get_size(area));
-  lcd_draw(panel_handle, area->x1, area->y1, area->x2 + 1, area->y2 + 1,
-           px_map);
+  hal_display_flush(area->x1, area->y1, area->x2, area->y2, px_map);
   lv_display_flush_ready(disp);
 }
 
@@ -60,21 +55,15 @@ static void increase_lvgl_tick(void *arg) {
 }
 
 static void init_system_components(void) {
-  ESP_LOGI(TAG, "Initializing NVS flash");
-  nvs_flash_init();
-
-  settings_init();
-
-  ESP_LOGI(TAG, "Initializing battery level");
-  battery_level_init();
-
-  ESP_LOGI(TAG, "Initializing LCD display");
-  lcd_init(&panel_handle);
-
-  ESP_LOGI(TAG, "Initializing gamepad");
-  gamepad_init();
-
+  ESP_LOGI(TAG, "Hardware init start");
+  hal_settings_init();
+  hal_power_init();
+  hal_display_init();
+  hal_input_init();
   hal_audio_init();
+  ESP_LOGI(TAG, "Hardware init ok: psram=%uKB free_heap=%uKB",
+           (unsigned)(platform_psram_size() / 1024),
+           (unsigned)(platform_free_heap() / 1024));
 }
 
 static void init_lvgl_display(void) {
@@ -83,10 +72,10 @@ static void init_lvgl_display(void) {
   ui_theme_init();
   ui_settings_load_persisted();
 
-  lv_display_t *disp = lv_display_create(LCD_WIDTH, LCD_HEIGHT);
+  lv_display_t *disp = lv_display_create(HAL_DISPLAY_WIDTH, HAL_DISPLAY_HEIGHT);
 
-  static lv_color_t buf1[LCD_HEIGHT * LCD_WIDTH / 10];
-  static lv_color_t buf2[LCD_HEIGHT * LCD_WIDTH / 10];
+  static lv_color_t buf1[HAL_DISPLAY_HEIGHT * HAL_DISPLAY_WIDTH / 10];
+  static lv_color_t buf2[HAL_DISPLAY_HEIGHT * HAL_DISPLAY_WIDTH / 10];
   lv_display_set_buffers(disp, buf1, buf2, sizeof(buf1),
                          LV_DISPLAY_RENDER_MODE_PARTIAL);
 
@@ -122,7 +111,8 @@ static void init_lvgl_display(void) {
 }
 
 static void init_ui(void) {
-  hal_storage_mount();
+  bool sd_ok = hal_storage_mount();
+  ESP_LOGI(TAG, "Storage %s", sd_ok ? "mounted" : "mount failed");
   preview_audio_restore_persisted_session();
   ui_home_create();
 }
@@ -158,5 +148,8 @@ void app_main(void) {
   init_lvgl_display();
   init_ui();
   app_init();
+  ESP_LOGI(TAG, "LAUNCHER_READY page=%d free_heap=%uKB psram=%uKB",
+           (int)g_ui.current_page, (unsigned)(platform_free_heap() / 1024),
+           (unsigned)(platform_psram_size() / 1024));
   run_main_loop();
 }

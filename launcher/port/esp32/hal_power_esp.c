@@ -10,7 +10,7 @@ bool hal_power_read_battery(hal_battery_t *out) {
   if (!out)
     return false;
 
-  battery_state s;
+  battery_state s = {0};
   battery_level_read(&s);
 
   out->millivolts = s.millivolts;

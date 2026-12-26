@@ -61,24 +61,33 @@ static bool playlist_copy_dirname(const char *path, char *out, size_t out_sz) {
 
 void audio_playlist_init(audio_playlist_t *pl) {
   pl->items         = NULL;
+  pl->owned_names   = NULL;
+  pl->shared_stride = 0;
   pl->count         = 0;
   pl->current_index = 0;
   pl->cwd[0]        = '\0';
   pl->from_shared   = false;
   pl->shuffle_pos   = 0;
-  /* shuffle_order is populated by shuffle_reset; no need to zero here. */
+  pl->shuffle_inited = false;
 }
 
 void audio_playlist_free(audio_playlist_t *pl) {
-  if (pl->items) {
+  if (pl->owned_names) {
+    free(pl->owned_names);
+    pl->owned_names = NULL;
+  } else if (pl->items) {
     for (int i = 0; i < pl->count; i++) {
       if (pl->items[i])
         free(pl->items[i]);
     }
+  }
+  if (pl->items) {
     free(pl->items);
     pl->items = NULL;
   }
   pl->count = 0;
+  pl->shared_stride = 0;
+  pl->shuffle_inited = false;
 }
 
 bool audio_playlist_build(audio_playlist_t *pl, const char *cwd_override,
@@ -94,31 +103,35 @@ bool audio_playlist_build(audio_playlist_t *pl, const char *cwd_override,
   else
     playlist_copy_dirname(current, pl->cwd, sizeof(pl->cwd));
 
-  /* ---- shared-names fast path ---- */
-  if (shared_names && shared_count > 0 &&
-      shared_name_stride == FM_NAME_LEN) {
-    pl->items = malloc((size_t)shared_count * sizeof(char *));
-    if (!pl->items) {
-      PL_LOGE("Failed to allocate memory for playlist from shared");
-      platform_free(shared_names);
-      return false;
+  /* ---- shared-names fast path (zero-copy ownership takeover) ---- */
+  if (shared_names) {
+    if (shared_count > 0 && shared_name_stride > 0) {
+      if (shared_count > AUDIO_PLAYLIST_MAX)
+        shared_count = AUDIO_PLAYLIST_MAX;
+      pl->items = malloc((size_t)shared_count * sizeof(char *));
+      if (!pl->items) {
+        PL_LOGE("Failed to allocate memory for playlist from shared");
+        platform_free(shared_names);
+        return false;
+      }
+      pl->owned_names = shared_names;
+      pl->shared_stride = shared_name_stride;
+      for (int i = 0; i < shared_count; i++)
+        pl->items[i] = shared_names + (size_t)i * (size_t)shared_name_stride;
+      pl->count = shared_count;
+      pl->from_shared   = true;
+      pl->current_index = shared_index >= 0 ? shared_index : 0;
+      if (pl->current_index >= pl->count)
+        pl->current_index = 0;
+      pl->shuffle_inited = false;
+      return true;
     }
-    for (int i = 0; i < shared_count; i++) {
-      const char *src = shared_names + (size_t)i * FM_NAME_LEN;
-      pl->items[i] = playlist_strdup(src);
-    }
-    pl->count = shared_count;
     platform_free(shared_names);
-    pl->from_shared   = true;
-    pl->current_index = shared_index >= 0 ? shared_index : 0;
-    if (pl->current_index >= pl->count)
-      pl->current_index = 0;
-    audio_playlist_shuffle_reset(pl, pl->current_index);
-    return true;
   }
 
-  /* ---- directory scan ---- */
-  pl->items = malloc(AUDIO_PLAYLIST_MAX * sizeof(char *));
+  /* ---- directory scan (growable pointer array) ---- */
+  int cap = 32;
+  pl->items = malloc((size_t)cap * sizeof(char *));
   if (!pl->items) {
     PL_LOGE("Failed to allocate memory for playlist");
     return false;
@@ -137,14 +150,24 @@ bool audio_playlist_build(audio_playlist_t *pl, const char *cwd_override,
       continue;
     if (!fm_is_playable_audio_filename(de->d_name))
       continue;
-    pl->items[pl->count] = playlist_strdup(de->d_name);
-    if (pl->items[pl->count])
-      pl->count++;
+    if (pl->count >= cap) {
+      int new_cap = cap * 2;
+      if (new_cap > AUDIO_PLAYLIST_MAX)
+        new_cap = AUDIO_PLAYLIST_MAX;
+      char **grown = realloc(pl->items, (size_t)new_cap * sizeof(char *));
+      if (!grown)
+        break;
+      pl->items = grown;
+      cap = new_cap;
+    }
+    char *copy = playlist_strdup(de->d_name);
+    if (copy)
+      pl->items[pl->count++] = copy;
   }
   closedir(dir);
 
   if (pl->count > 1)
-    qsort(pl->items, pl->count, sizeof(char *), playlist_compare);
+    qsort(pl->items, (size_t)pl->count, sizeof(char *), playlist_compare);
 
   const char *cur = fm_base_name(current);
   for (int i = 0; i < pl->count; i++) {
@@ -154,7 +177,7 @@ bool audio_playlist_build(audio_playlist_t *pl, const char *cwd_override,
     }
   }
 
-  audio_playlist_shuffle_reset(pl, pl->current_index);
+  pl->shuffle_inited = false;
   return true;
 }
 
@@ -166,10 +189,10 @@ void audio_playlist_shuffle_reset(audio_playlist_t *pl, int start_index) {
     start_index = 0;
 
   for (int i = 0; i < pl->count; i++)
-    pl->shuffle_order[i] = i;
+    pl->shuffle_order[i] = (uint16_t)i;
 
   if (start_index != 0) {
-    int tmp = pl->shuffle_order[0];
+    uint16_t tmp = pl->shuffle_order[0];
     pl->shuffle_order[0] = pl->shuffle_order[start_index];
     pl->shuffle_order[start_index] = tmp;
   }
@@ -177,17 +200,18 @@ void audio_playlist_shuffle_reset(audio_playlist_t *pl, int start_index) {
   for (int i = pl->count - 1; i > 1; i--) {
     uint32_t r = playlist_random_u32();
     int j = 1 + (int)(r % (uint32_t)i);
-    int tmp = pl->shuffle_order[i];
+    uint16_t tmp = pl->shuffle_order[i];
     pl->shuffle_order[i] = pl->shuffle_order[j];
     pl->shuffle_order[j] = tmp;
   }
 
   pl->shuffle_pos = 0;
+  pl->shuffle_inited = true;
 }
 
 static int shuffle_find_pos(audio_playlist_t *pl, int playlist_index) {
   for (int i = 0; i < pl->count; i++) {
-    if (pl->shuffle_order[i] == playlist_index)
+    if ((int)pl->shuffle_order[i] == playlist_index)
       return i;
   }
   return 0;
@@ -197,6 +221,8 @@ int audio_playlist_shuffle_step(audio_playlist_t *pl, int delta,
                                 bool restart_round) {
   if (pl->count <= 1)
     return pl->current_index;
+  if (!pl->shuffle_inited)
+    audio_playlist_shuffle_reset(pl, pl->current_index);
 
   pl->shuffle_pos = shuffle_find_pos(pl, pl->current_index);
 

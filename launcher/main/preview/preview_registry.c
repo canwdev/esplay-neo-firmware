@@ -17,23 +17,27 @@ static const preview_app_t *s_apps[] = {
 
 static const preview_app_t *s_active;
 
-bool preview_can_open(const char *path) {
+const preview_app_t *preview_app_for_path(const char *path) {
+  if (!path)
+    return NULL;
   for (size_t i = 0; i < sizeof(s_apps) / sizeof(s_apps[0]); i++) {
     if (s_apps[i]->can_open(path))
-      return true;
+      return s_apps[i];
   }
-  return false;
+  return NULL;
+}
+
+bool preview_can_open(const char *path) {
+  return preview_app_for_path(path) != NULL;
 }
 
 bool preview_open_for_path(const char *path, preview_open_args_t *args) {
-  for (size_t i = 0; i < sizeof(s_apps) / sizeof(s_apps[0]); i++) {
-    if (s_apps[i]->can_open(path)) {
-      if (s_apps[i]->open(path, args)) {
-        s_active = s_apps[i];
-        return true;
-      }
-      return false;
-    }
+  const preview_app_t *app = preview_app_for_path(path);
+  if (!app)
+    return false;
+  if (app->open(path, args)) {
+    s_active = app;
+    return true;
   }
   return false;
 }

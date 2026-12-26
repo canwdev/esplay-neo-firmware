@@ -5,6 +5,7 @@
 #include "hal_power.h"
 #include "lvgl.h"
 #include <stdbool.h>
+#include <string.h>
 
 #define UI_CHROME_BAR_H    16
 #define UI_CHROME_GAP      2
@@ -15,24 +16,30 @@
 static lv_obj_t *s_active_battery;
 static lv_obj_t *s_active_music_label;
 static bool s_music_active;
+static char s_last_battery_symbol[8];
+static bool s_last_battery_valid;
 
-static void ui_chrome_battery_symbol(const hal_battery_t *bat, char *out,
-                                     size_t out_sz) {
-  const char *sym;
+static const char *ui_chrome_battery_symbol(const hal_battery_t *bat) {
   if (bat->charging)
-    sym = LV_SYMBOL_CHARGE;
-  else if (bat->percentage > 75)
-    sym = LV_SYMBOL_BATTERY_FULL;
-  else if (bat->percentage > 50)
-    sym = LV_SYMBOL_BATTERY_3;
-  else if (bat->percentage > 25)
-    sym = LV_SYMBOL_BATTERY_2;
-  else if (bat->percentage > 5)
-    sym = LV_SYMBOL_BATTERY_1;
-  else
-    sym = LV_SYMBOL_BATTERY_EMPTY;
+    return LV_SYMBOL_CHARGE;
+  if (bat->percentage > 75)
+    return LV_SYMBOL_BATTERY_FULL;
+  if (bat->percentage > 50)
+    return LV_SYMBOL_BATTERY_3;
+  if (bat->percentage > 25)
+    return LV_SYMBOL_BATTERY_2;
+  if (bat->percentage > 5)
+    return LV_SYMBOL_BATTERY_1;
+  return LV_SYMBOL_BATTERY_EMPTY;
+}
 
-  lv_snprintf(out, out_sz, "%s", sym);
+static void ui_chrome_label_set(lv_obj_t *lbl, const char *text) {
+  if (!lbl || !lv_obj_is_valid(lbl))
+    return;
+  const char *cur = lv_label_get_text(lbl);
+  if (cur && text && strcmp(cur, text) == 0)
+    return;
+  lv_label_set_text(lbl, text ? text : "");
 }
 
 lv_coord_t ui_chrome_body_top(void) {
@@ -74,39 +81,37 @@ ui_chrome_t ui_chrome_create(lv_obj_t *parent, const char *title) {
 
   s_active_music_label = left;
   s_active_battery = chrome.battery_label;
+  chrome.music_label = left;
+  s_last_battery_valid = false;
+  s_last_battery_symbol[0] = '\0';
   ui_chrome_update_battery();
 
   return chrome;
 }
 
 void ui_chrome_set_title(ui_chrome_t *chrome, const char *title) {
-  if (!chrome || !chrome->title_label || !lv_obj_is_valid(chrome->title_label))
+  if (!chrome || !chrome->title_label)
     return;
-  lv_label_set_text(chrome->title_label, title ? title : "");
+  ui_chrome_label_set(chrome->title_label, title);
 }
 
 void ui_chrome_set_music_active(bool active) {
   s_music_active = active;
   if (!s_active_music_label || !lv_obj_is_valid(s_active_music_label))
     return;
-  lv_label_set_text(s_active_music_label, active ? LV_SYMBOL_AUDIO : "");
+  ui_chrome_label_set(s_active_music_label, active ? LV_SYMBOL_AUDIO : "");
 }
 
 void ui_chrome_detach(ui_chrome_t *chrome) {
-  if (chrome && chrome->title_label && lv_obj_is_valid(chrome->title_label)) {
-    lv_obj_t *bar = lv_obj_get_parent(chrome->title_label);
-    if (bar && lv_obj_is_valid(bar) && lv_obj_get_child_cnt(bar) > 0) {
-      lv_obj_t *left = lv_obj_get_child(bar, 0);
-      if (left == s_active_music_label)
-        s_active_music_label = NULL;
-    }
-  }
-  if (chrome && chrome->battery_label == s_active_battery)
+  if (!chrome)
+    return;
+  if (chrome->battery_label == s_active_battery)
     s_active_battery = NULL;
-  if (chrome) {
-    chrome->title_label   = NULL;
-    chrome->battery_label = NULL;
-  }
+  if (chrome->music_label == s_active_music_label)
+    s_active_music_label = NULL;
+  chrome->title_label   = NULL;
+  chrome->battery_label = NULL;
+  chrome->music_label   = NULL;
 }
 
 void ui_chrome_update_battery(void) {
@@ -117,7 +122,14 @@ void ui_chrome_update_battery(void) {
   if (!hal_power_read_battery(&bat))
     return;
 
-  char sym[8];
-  ui_chrome_battery_symbol(&bat, sym, sizeof(sym));
+  const char *sym = ui_chrome_battery_symbol(&bat);
+  if (s_last_battery_valid && strcmp(s_last_battery_symbol, sym) == 0)
+    return;
+  size_t sym_len = strlen(sym);
+  if (sym_len >= sizeof(s_last_battery_symbol))
+    sym_len = sizeof(s_last_battery_symbol) - 1;
+  memcpy(s_last_battery_symbol, sym, sym_len);
+  s_last_battery_symbol[sym_len] = '\0';
+  s_last_battery_valid = true;
   lv_label_set_text(s_active_battery, sym);
 }

@@ -26,6 +26,7 @@ typedef struct preview_app {
 } preview_app_t;
 
 bool preview_can_open(const char *path);
+const preview_app_t *preview_app_for_path(const char *path);
 bool preview_open_for_path(const char *path, preview_open_args_t *args);
 void preview_close(void);
 bool preview_is_active(void);

@@ -21,6 +21,7 @@ static char      s_raw[LRC_RAW_MAX];
 
 static int       s_last_idx;
 static uint32_t  s_last_displayed_ms;
+static int       s_last_built_idx = -1;
 
 /** Buffer for the merged display text returned by get_text. */
 static char s_display_buf[512];
@@ -58,6 +59,7 @@ void preview_audio_lrc_init(void) {
   s_count             = 0;
   s_last_idx          = -1;
   s_last_displayed_ms = UINT32_MAX;
+  s_last_built_idx    = -1;
   s_raw[0]            = '\0';
 }
 
@@ -65,6 +67,7 @@ void preview_audio_lrc_parse(const char *lyrics) {
   s_count             = 0;
   s_last_idx          = -1;
   s_last_displayed_ms = UINT32_MAX;
+  s_last_built_idx    = -1;
 
   if (!lyrics || lyrics[0] == '\0')
     return;
@@ -202,6 +205,8 @@ static int find_index(uint32_t pos_ms) {
 /* ---- build merged display text ---- */
 
 static const char *build_text(int idx) {
+  if (idx == s_last_built_idx)
+    return s_display_buf;
   /* merge consecutive lines sharing the same timestamp (bilingual).
    * find_index returns the LAST index with this timestamp,
    * so scan backward to find the first. */
@@ -223,6 +228,7 @@ static const char *build_text(int idx) {
     off += len;
   }
   s_display_buf[off] = '\0';
+  s_last_built_idx = idx;
   return s_display_buf;
 }
 

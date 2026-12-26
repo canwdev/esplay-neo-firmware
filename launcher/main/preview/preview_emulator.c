@@ -69,35 +69,32 @@ static bool match_ext(const char *ext_list, const char *ext)
     return false;
 }
 
-static bool preview_emu_can_open(const char *path)
+static const emu_entry_t *emu_find(const char *path)
 {
     const char *ext = get_ext(path);
-    if (!ext || !*ext) return false;
-
+    if (!ext || !*ext)
+        return NULL;
     for (size_t i = 0; i < sizeof(s_emu_map) / sizeof(s_emu_map[0]); i++) {
         if (match_ext(s_emu_map[i].extensions, ext))
-            return true;
+            return &s_emu_map[i];
     }
-    return false;
+    return NULL;
+}
+
+static bool preview_emu_can_open(const char *path)
+{
+    return emu_find(path) != NULL;
 }
 
 static bool preview_emu_open(const char *path, preview_open_args_t *args)
 {
     (void)args;
 
-    const char *ext = get_ext(path);
-    const char *emu_name = NULL;
-    int ota_slot = -1;
-
-    for (size_t i = 0; i < sizeof(s_emu_map) / sizeof(s_emu_map[0]); i++) {
-        if (match_ext(s_emu_map[i].extensions, ext)) {
-            emu_name = s_emu_map[i].emu_name;
-            ota_slot = s_emu_map[i].ota_slot;
-            break;
-        }
-    }
-
-    if (!emu_name || ota_slot < 0) return false;
+    const emu_entry_t *entry = emu_find(path);
+    if (!entry)
+        return false;
+    const char *emu_name = entry->emu_name;
+    int ota_slot = entry->ota_slot;
 
     const char *root = hal_storage_root();
     char config_path[FM_PATH_MAX];
@@ -107,17 +104,19 @@ static bool preview_emu_open(const char *path, preview_open_args_t *args)
     char config_dir[FM_PATH_MAX];
     snprintf(config_dir, sizeof(config_dir), "%s/retro-go/config", root);
 
-    char mkdir_buf[FM_PATH_MAX];
-    strncpy(mkdir_buf, config_dir, sizeof(mkdir_buf) - 1);
-    mkdir_buf[sizeof(mkdir_buf) - 1] = '\0';
-    for (char *p = mkdir_buf + 1; *p; p++) {
-        if (*p == '/') {
-            *p = '\0';
-            mkdir(mkdir_buf, 0755);
-            *p = '/';
+    struct stat st;
+    if (stat(config_dir, &st) != 0) {
+        char mkdir_buf[FM_PATH_MAX];
+        strlcpy(mkdir_buf, config_dir, sizeof(mkdir_buf));
+        for (char *p = mkdir_buf + 1; *p; p++) {
+            if (*p == '/') {
+                *p = '\0';
+                mkdir(mkdir_buf, 0755);
+                *p = '/';
+            }
         }
+        mkdir(config_dir, 0755);
     }
-    mkdir(config_dir, 0755);
 
     FILE *f = fopen(config_path, "w");
     if (!f) {
@@ -146,7 +145,7 @@ static bool preview_emu_open(const char *path, preview_open_args_t *args)
         return false;
     }
 
-    vTaskDelay(pdMS_TO_TICKS(100));
+    s_active = true;
     esp_restart();
 
     return true;

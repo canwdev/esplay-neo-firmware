@@ -10,6 +10,15 @@ void *platform_malloc(size_t size) {
   return malloc(size);
 }
 
+void *platform_malloc_prefer_psram(size_t size) {
+#if CONFIG_SPIRAM
+  void *p = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (p)
+    return p;
+#endif
+  return malloc(size);
+}
+
 void platform_free(void *ptr) {
   free(ptr);
 }
