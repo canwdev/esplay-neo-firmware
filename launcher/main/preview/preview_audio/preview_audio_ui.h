@@ -15,6 +15,8 @@ extern "C" {
 #define AUDIO_UI_LYRIC_ROW_H 17
 #define AUDIO_UI_LYRIC_VIEW_H (AUDIO_UI_LYRIC_ROWS * AUDIO_UI_LYRIC_ROW_H)
 #define AUDIO_UI_LYRIC_POOL 4
+#define AUDIO_UI_COVER_BOX_SIZE 56
+#define AUDIO_UI_COVER_MAX_DIM  54
 
 /* ------------------------------------------------------------------ state */
 
@@ -31,6 +33,11 @@ typedef struct {
   lv_obj_t *vol_pct_label;
   lv_obj_t *eq_label;
   lv_obj_t *mode_label;
+  lv_obj_t *cover_box;
+  lv_obj_t *cover_img;
+  lv_obj_t *cover_placeholder;
+  lv_image_dsc_t cover_dsc;
+  bool     cover_has;
   lv_obj_t *lyric_viewport;
   lv_obj_t *lyric_rows[AUDIO_UI_LYRIC_POOL];
 
@@ -93,6 +100,13 @@ void audio_ui_reset_track(audio_ui_t *ui);
 
 /** Update only the volume label if it changed. */
 void audio_ui_set_volume(audio_ui_t *ui, uint8_t volume);
+
+/** Show an RGB565 cover image at the top-right corner of the player card. */
+void audio_ui_set_cover(audio_ui_t *ui, const void *pixels, int32_t width,
+                        int32_t height);
+
+/** Clear the cover and show the placeholder icon. */
+void audio_ui_clear_cover(audio_ui_t *ui);
 
 /** Update the scrolling multi-line lyric window for @a current_group. */
 void audio_ui_update_lyrics(audio_ui_t *ui, int current_group, bool force);

@@ -7,8 +7,10 @@
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "gamepad.h"
+#include "sdkconfig.h"
 
 // New ADC headers for 5.x
 #include "esp_adc/adc_cali.h"
@@ -25,6 +27,18 @@ static volatile bool battery_monitor_enabled = true;
 static battery_state s_cached_battery;
 static TickType_t s_cached_tick;
 static volatile bool s_cached_valid = false;
+static SemaphoreHandle_t s_battery_lock = NULL;
+
+/* Debounced/latched charger status. The Li-ion charger can drop back from
+ * FULL_CHARGED to CHARGING for a while when the device load keeps the cell
+ * near the recharge threshold. Latch FULL until USB is unplugged so the UI
+ * and status LED do not oscillate at end of charge. */
+static charging_state s_charge_status = NO_CHRG;
+static charging_state s_charge_candidate = NO_CHRG;
+static int s_charge_candidate_count = 0;
+static int s_full_streak = 0;
+static bool s_charge_status_valid = false;
+static bool s_full_latched = false;
 
 /* Activity/BUSY indication (e.g. SD card transactions). */
 static volatile bool s_activity_seen = false;
@@ -94,44 +108,63 @@ charging_state getChargeStatus() {
   return FULL_CHARGED;
 }
 
+static void battery_update_charge_status(void) {
+  charging_state raw = getChargeStatus();
+  charging_state next = s_charge_status;
+
+  if (raw == FULL_CHARGED)
+    s_full_streak++;
+  else
+    s_full_streak = 0;
+
+  if (!s_charge_status_valid) {
+    next = raw;
+    s_charge_candidate = raw;
+    s_charge_candidate_count = 0;
+    s_charge_status_valid = true;
+  } else if (raw == s_charge_status) {
+    s_charge_candidate = raw;
+    s_charge_candidate_count = 0;
+  } else if (raw == s_charge_candidate) {
+    if (++s_charge_candidate_count >= 2) {
+      next = raw;
+      s_charge_candidate_count = 0;
+    }
+  } else {
+    s_charge_candidate = raw;
+    s_charge_candidate_count = 1;
+  }
+
+  if (next == NO_CHRG)
+    s_full_latched = false;
+  if (s_full_latched) {
+    next = FULL_CHARGED;
+  } else if (s_full_streak >= 2) {
+    /* Two consecutive FULL seconds: charger has finished charging; ignore
+     * subsequent FULL/CHARGING bounce until unplug. */
+    next = FULL_CHARGED;
+    s_full_latched = true;
+  }
+
+  s_charge_status = next;
+}
+
 static void battery_monitor_task(void *pvParameters) {
   (void)pvParameters;
   bool low_batt = false;
-  bool have_chrg = false;
-  charging_state chrg = NO_CHRG;
-  charging_state chrg_candidate = NO_CHRG;
-  int chrg_same = 0;
   uint32_t last_batt_read = power_now_ms() - 1000u;
 
   while (true) {
     uint32_t now = power_now_ms();
     if (battery_monitor_enabled && (uint32_t)(now - last_batt_read) >= 1000u) {
       last_batt_read = now;
+      battery_update_charge_status();
       battery_state battery;
       battery_level_read(&battery);
 
-      charging_state raw = getChargeStatus();
-      if (!have_chrg) {
-        chrg = raw;
-        chrg_candidate = raw;
-        chrg_same = 0;
-        have_chrg = true;
-      } else if (raw == chrg) {
-        chrg_candidate = raw;
-        chrg_same = 0;
-      } else if (raw == chrg_candidate) {
-        if (++chrg_same >= 2) {
-          chrg = raw;
-          chrg_same = 0;
-        }
-      } else {
-        chrg_candidate = raw;
-        chrg_same = 1;
-      }
-
       /* Low-battery warning with hysteresis; charging/full is shown instead
        * while plugged in. */
-      if (chrg == NO_CHRG) {
+      if (s_charge_status == NO_CHRG) {
         if (!low_batt) {
           if (battery.percentage <= 2)
             low_batt = true;
@@ -153,7 +186,7 @@ static void battery_monitor_task(void *pvParameters) {
     if (busy) {
       /* Regular 4 Hz blink while disk/system activity is recent. */
       led = ((now / ACTIVITY_BLINK_HALF_MS) & 1u) != 0;
-    } else if (have_chrg && chrg == CHARGING) {
+    } else if (s_charge_status_valid && s_charge_status == CHARGING) {
       led = true;
     } else if (low_batt) {
       /* Regular 1 Hz low-battery blink. */
@@ -203,11 +236,20 @@ void battery_level_init() {
       .unit_id = ADC_UNIT_1,
       .atten = ADC_ATTEN_DB_12,
       .bitwidth = ADC_BITWIDTH_DEFAULT,
+#if CONFIG_IDF_TARGET_ESP32
+      .default_vref = 1100,
+#endif
   };
 
   if (adc_cali_create_scheme_line_fitting(&cali_config, &adc1_cali_handle) ==
       ESP_OK) {
     do_calibration = true;
+  }
+
+  s_battery_lock = xSemaphoreCreateMutex();
+  if (!s_battery_lock) {
+    ESP_LOGE(TAG, "Failed to create battery lock");
+    return;
   }
 
   input_battery_initialized = true;
@@ -216,13 +258,16 @@ void battery_level_init() {
 }
 
 void battery_level_read(battery_state *out_state) {
-  if (!input_battery_initialized || !out_state)
+  if (!input_battery_initialized || !out_state || !s_battery_lock)
+    return;
+  if (xSemaphoreTake(s_battery_lock, portMAX_DELAY) != pdTRUE)
     return;
 
   TickType_t now = xTaskGetTickCount();
   if (s_cached_valid &&
       (TickType_t)(now - s_cached_tick) < pdMS_TO_TICKS(1000)) {
     *out_state = s_cached_battery;
+    xSemaphoreGive(s_battery_lock);
     return;
   }
 
@@ -250,6 +295,7 @@ void battery_level_read(battery_state *out_state) {
       *out_state = s_cached_battery;
     else
       *out_state = (battery_state){0};
+    xSemaphoreGive(s_battery_lock);
     return;
   }
 
@@ -279,11 +325,12 @@ void battery_level_read(battery_state *out_state) {
   if (result.percentage < 0)
     result.percentage = 0;
 
-  result.state = getChargeStatus();
+  result.state = s_charge_status_valid ? s_charge_status : getChargeStatus();
   s_cached_battery = result;
   s_cached_tick = now;
   s_cached_valid = true;
   *out_state = result;
+  xSemaphoreGive(s_battery_lock);
 }
 
 void battery_level_force_voltage(float volts) { forced_adc_value = volts; }

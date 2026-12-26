@@ -2,6 +2,7 @@
 #define PREVIEW_IMAGE_DECODE_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #define IMAGE_DECODE_MAX_WIDTH   640
@@ -37,6 +38,15 @@ image_kind_t image_kind_for_path(const char *path);
  * with image_document_release(). */
 bool image_document_open(const char *path, image_kind_t kind, int32_t max_w,
                          int32_t max_h, image_document_t *doc);
+
+/* Coalesce a PNG's IDAT chunks in-place into a single IDAT so that large
+ * embedded covers can be streamed/decoded with minimal RAM. */
+bool image_png_make_single_idat(uint8_t *data, size_t size, size_t *out_size);
+
+/* Decode an in-memory JPEG/PNG image (e.g. ID3 APIC cover art). */
+bool image_document_open_mem(const uint8_t *data, size_t size,
+                             image_kind_t kind, int32_t max_w, int32_t max_h,
+                             image_document_t *doc);
 
 /* Decode the next GIF frame into doc->pixels and return its delay in ms. */
 bool image_document_next_gif_frame(image_document_t *doc, int32_t *delay_ms);

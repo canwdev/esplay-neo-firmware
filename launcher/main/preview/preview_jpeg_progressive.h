@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stddef.h>
 #include <stdio.h>
 
 /* Low-memory preview decoder for progressive (SOF2) JPEG files.
@@ -20,5 +21,13 @@ bool preview_jpeg_progressive_decode(FILE *file, int32_t max_w, int32_t max_h,
                                      uint16_t **out_pixels, int32_t *out_w,
                                      int32_t *out_h, int32_t *out_src_w,
                                      int32_t *out_src_h);
+
+/* Same low-memory fallback for an in-memory JPEG (also supports unusual
+ * baseline SOF0 sampling layouts rejected by TJPGD). */
+bool preview_jpeg_progressive_decode_mem(const uint8_t *data, size_t size,
+                                         int32_t max_w, int32_t max_h,
+                                         uint16_t **out_pixels, int32_t *out_w,
+                                         int32_t *out_h, int32_t *out_src_w,
+                                         int32_t *out_src_h);
 
 #endif

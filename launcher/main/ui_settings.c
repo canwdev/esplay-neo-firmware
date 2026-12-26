@@ -522,7 +522,12 @@ void ui_settings_create(void) {
   hal_battery_t bat = {0};
   const char *charge_status = "Unknown";
   if (hal_power_read_battery(&bat)) {
-    charge_status = bat.charging ? "Charging" : "Discharging";
+    if (bat.charging)
+      charge_status = "Charging";
+    else if (bat.full)
+      charge_status = "Fully charged";
+    else
+      charge_status = "Discharging";
   }
   char battery_body[96];
   snprintf(battery_body, sizeof(battery_body),

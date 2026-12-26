@@ -24,6 +24,9 @@ static const uint8_t pj_zigzag[64] = {
 
 typedef struct {
   FILE *file;
+  const uint8_t *mem;
+  size_t mem_len;
+  size_t mem_pos;
   uint8_t buf[PJ_READER_BUF_SIZE];
   int pos;
   int len;
@@ -79,6 +82,7 @@ typedef struct {
   int32_t max_w;
   int32_t max_h;
   bool have_frame;
+  bool baseline;
   bool dc_done[PJ_MAX_COMPONENTS];
   bool dc_complete;
 } pj_decoder_t;
@@ -108,6 +112,13 @@ static bool pj_memory_ok(uint64_t total_need, uint64_t largest_alloc) {
 /* ------------------------------------------------------------------ reader */
 
 static int pj_getc(pj_reader_t *r) {
+  if (r->mem) {
+    if (r->mem_pos >= r->mem_len) {
+      r->eof = true;
+      return -1;
+    }
+    return r->mem[r->mem_pos++];
+  }
   if (r->pos >= r->len) {
     size_t n = fread(r->buf, 1, sizeof(r->buf), r->file);
     r->pos = 0;
@@ -366,8 +377,9 @@ static bool pj_parse_dri(pj_decoder_t *d, int len) {
 }
 
 static bool pj_parse_sof(pj_decoder_t *d, int len, int marker) {
-  if (marker != 0xC2 || d->have_frame)
+  if ((marker != 0xC0 && marker != 0xC2) || d->have_frame)
     return false;
+  d->baseline = (marker == 0xC0);
   pj_reader_t *r = &d->rd;
   if (len < 6)
     return false;
@@ -449,17 +461,19 @@ static bool pj_parse_sof(pj_decoder_t *d, int len, int marker) {
 
   uint64_t out_bytes = (uint64_t)d->max_w * (uint64_t)d->max_h * 2u;
   int m = 1;
-  for (int cand = 4; cand >= 2; cand >>= 1) {
-    uint64_t limit = (cand == 4) ? 50000u : 200000u;
-    if (total_blocks > limit)
-      continue;
-    uint64_t k = (uint64_t)cand * (uint64_t)cand;
-    uint64_t coeff_bytes = total_blocks * k * sizeof(int16_t);
-    uint64_t largest_c = max_comp_blocks * k * sizeof(int16_t);
-    uint64_t largest = largest_c > out_bytes ? largest_c : out_bytes;
-    if (pj_memory_ok(coeff_bytes + out_bytes + PJ_MEM_RESERVE, largest)) {
-      m = cand;
-      break;
+  if (!d->baseline) {
+    for (int cand = 4; cand >= 2; cand >>= 1) {
+      uint64_t limit = (cand == 4) ? 50000u : 200000u;
+      if (total_blocks > limit)
+        continue;
+      uint64_t k = (uint64_t)cand * (uint64_t)cand;
+      uint64_t coeff_bytes = total_blocks * k * sizeof(int16_t);
+      uint64_t largest_c = max_comp_blocks * k * sizeof(int16_t);
+      uint64_t largest = largest_c > out_bytes ? largest_c : out_bytes;
+      if (pj_memory_ok(coeff_bytes + out_bytes + PJ_MEM_RESERVE, largest)) {
+        m = cand;
+        break;
+      }
     }
   }
   if (m == 1) {
@@ -664,6 +678,90 @@ static bool pj_decode_dc_first(pj_decoder_t *d, const pj_scan_t *scan) {
             shifted = -32768;
           int idx = pj_block_index(d, scan, interleaved, mcu, k, bx, by, cols);
           c->coeffs[(size_t)idx * (size_t)d->coeff_k] = (int16_t)shifted;
+        }
+      }
+    }
+    if (ri > 0 && (mcu % ri) == ri - 1 && mcu + 1 < total) {
+      if (!pj_consume_restart(&bits, &d->rd))
+        return false;
+      memset(pred, 0, sizeof(pred));
+    }
+  }
+  pj_bits_align(&bits);
+  return true;
+}
+
+static bool pj_decode_baseline_scan(pj_decoder_t *d, const pj_scan_t *scan) {
+  if (scan->ss != 0 || scan->se != 63 || scan->ah != 0 || scan->al != 0)
+    return false;
+  int total = 0;
+  int interleaved = 0;
+  if (!pj_scan_total_mcus(d, scan, &total, &interleaved))
+    return false;
+  int cols = 1;
+  if (interleaved) {
+    cols = (int)(((uint64_t)d->width + (uint64_t)d->sampling_h * 8u - 1u) /
+                 ((uint64_t)d->sampling_h * 8u));
+  }
+  for (int s = 0; s < scan->ncomp; ++s) {
+    if (scan->td[s] > 3 || !d->dc_huff[scan->td[s]].valid)
+      return false;
+    if (scan->ta[s] > 3 || !d->ac_huff[scan->ta[s]].valid)
+      return false;
+  }
+
+  pj_bits_t bits;
+  pj_bits_init(&bits, &d->rd);
+  int pred[PJ_MAX_COMPONENTS] = {0};
+  int ri = d->restart_interval;
+
+  for (int mcu = 0; mcu < total; ++mcu) {
+    for (int k = 0; k < scan->ncomp; ++k) {
+      int ci = scan->ci[k];
+      pj_comp_t *c = &d->comp[ci];
+      int nbx = interleaved ? c->h : 1;
+      int nby = interleaved ? c->v : 1;
+      for (int by = 0; by < nby; ++by) {
+        for (int bx = 0; bx < nbx; ++bx) {
+          int s = pj_decode_huff(&bits, &d->dc_huff[scan->td[k]]);
+          if (s < 0 || s > 15)
+            return false;
+          int diff = 0;
+          if (!pj_receive_extend(&bits, s, &diff))
+            return false;
+          int p = pred[ci] + diff;
+          if (p > 32767)
+            p = 32767;
+          else if (p < -32768)
+            p = -32768;
+          pred[ci] = p;
+          int idx = pj_block_index(d, scan, interleaved, mcu, k, bx, by, cols);
+          c->coeffs[(size_t)idx * (size_t)d->coeff_k] = (int16_t)p;
+
+          /* Skip the AC coefficients: only the DC term is needed for the
+           * 1/8-resolution cover preview. */
+          int ta = scan->ta[k];
+          int zz = 1;
+          while (zz <= 63) {
+            int rs = pj_decode_huff(&bits, &d->ac_huff[ta]);
+            if (rs < 0)
+              return false;
+            int r = rs >> 4;
+            int sz = rs & 0x0F;
+            if (sz == 0) {
+              if (r == 15) {
+                zz += 16;
+                continue;
+              }
+              break; /* EOB */
+            }
+            zz += r;
+            if (zz > 63)
+              return false;
+            if (pj_get_bits(&bits, sz) < 0)
+              return false;
+            zz++;
+          }
         }
       }
     }
@@ -995,10 +1093,10 @@ static void pj_free_comps(pj_decoder_t *d) {
   }
 }
 
-bool preview_jpeg_progressive_decode(FILE *file, int32_t max_w, int32_t max_h,
-                                     uint16_t **out_pixels, int32_t *out_w,
-                                     int32_t *out_h, int32_t *out_src_w,
-                                     int32_t *out_src_h) {
+static bool pj_decode_ext(FILE *file, const uint8_t *mem, size_t mem_len,
+                          int32_t max_w, int32_t max_h, uint16_t **out_pixels,
+                          int32_t *out_w, int32_t *out_h, int32_t *out_src_w,
+                          int32_t *out_src_h) {
   if (out_pixels)
     *out_pixels = NULL;
   if (out_w)
@@ -1009,9 +1107,9 @@ bool preview_jpeg_progressive_decode(FILE *file, int32_t max_w, int32_t max_h,
     *out_src_w = 0;
   if (out_src_h)
     *out_src_h = 0;
-  if (!file || !out_pixels || max_w <= 0 || max_h <= 0)
+  if ((!file && !mem) || !out_pixels || max_w <= 0 || max_h <= 0)
     return false;
-  if (fseek(file, 0, SEEK_SET) != 0)
+  if (file && fseek(file, 0, SEEK_SET) != 0)
     return false;
 
   pj_decoder_t *d = (pj_decoder_t *)platform_malloc(sizeof(pj_decoder_t));
@@ -1019,6 +1117,8 @@ bool preview_jpeg_progressive_decode(FILE *file, int32_t max_w, int32_t max_h,
     return false;
   memset(d, 0, sizeof(*d));
   d->rd.file = file;
+  d->rd.mem = mem;
+  d->rd.mem_len = mem_len;
   d->max_w = max_w;
   d->max_h = max_h;
 
@@ -1045,7 +1145,7 @@ bool preview_jpeg_progressive_decode(FILE *file, int32_t max_w, int32_t max_h,
     if ((marker >= 0xD0 && marker <= 0xD7) || marker == 0x01)
       continue;
 
-    if (marker == 0xC2) {
+    if (marker == 0xC0 || marker == 0xC2) {
       int len = pj_read_u16(&d->rd);
       if (len < 2 || !pj_parse_sof(d, len - 2, marker))
         goto cleanup;
@@ -1074,7 +1174,12 @@ bool preview_jpeg_progressive_decode(FILE *file, int32_t max_w, int32_t max_h,
       pj_scan_t scan;
       if (len < 2 || !pj_parse_sos(d, len - 2, &scan))
         goto cleanup;
-      if (scan.ss == 0 && scan.se == 0) {
+      if (d->baseline) {
+        if (!pj_decode_baseline_scan(d, &scan))
+          goto cleanup;
+        d->dc_complete = true;
+        break;
+      } else if (scan.ss == 0 && scan.se == 0) {
         if (scan.ah == 0) {
           if (!pj_decode_dc_first(d, &scan))
             goto cleanup;
@@ -1113,8 +1218,7 @@ bool preview_jpeg_progressive_decode(FILE *file, int32_t max_w, int32_t max_h,
     }
 
     /* Unknown / APP / COM / other segment with a length field. */
-    if (marker == 0xC0 || marker == 0xC1 || (marker >= 0xC3 && marker <= 0xCF)) {
-      /* Only progressive SOF2 is handled by this fallback. */
+    if (marker == 0xC1 || (marker >= 0xC3 && marker <= 0xCF)) {
       goto cleanup;
     }
     int len = pj_read_u16(&d->rd);
@@ -1137,4 +1241,21 @@ cleanup:
   pj_free_comps(d);
   platform_free(d);
   return ok;
+}
+
+bool preview_jpeg_progressive_decode(FILE *file, int32_t max_w, int32_t max_h,
+                                     uint16_t **out_pixels, int32_t *out_w,
+                                     int32_t *out_h, int32_t *out_src_w,
+                                     int32_t *out_src_h) {
+  return pj_decode_ext(file, NULL, 0, max_w, max_h, out_pixels, out_w, out_h,
+                       out_src_w, out_src_h);
+}
+
+bool preview_jpeg_progressive_decode_mem(const uint8_t *data, size_t size,
+                                         int32_t max_w, int32_t max_h,
+                                         uint16_t **out_pixels, int32_t *out_w,
+                                         int32_t *out_h, int32_t *out_src_w,
+                                         int32_t *out_src_h) {
+  return pj_decode_ext(NULL, data, size, max_w, max_h, out_pixels, out_w, out_h,
+                       out_src_w, out_src_h);
 }

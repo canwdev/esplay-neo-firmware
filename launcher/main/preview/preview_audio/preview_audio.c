@@ -3,6 +3,7 @@
 #include "preview_audio_playlist.h"
 #include "preview_audio_tags.h"
 #include "preview_audio_ui.h"
+#include "preview_image_decode.h"
 
 #include "ui_backlight.h"
 
@@ -64,6 +65,8 @@ static audio_track_info_t s_last_ti;
 static bool s_last_ti_valid;
 static bool s_last_lrc_flag;
 static char s_tech_buf[128];
+static image_document_t s_cover;
+static bool s_cover_ready;
 
 static const char *preview_audio_current_path(void);
 static void preview_audio_reset_session_state(void);
@@ -127,6 +130,102 @@ static void preview_audio_persist_state(bool armed) {
 static void preview_audio_sync_file_manager_cwd(void) {
   if (s_pl.cwd[0] != '\0')
     fm_set_cwd(s_pl.cwd);
+}
+
+static bool preview_audio_cover_join(char *out, size_t out_sz,
+                                     const char *dir, const char *name) {
+  strlcpy(out, dir, out_sz);
+  if (strlcat(out, "/", out_sz) >= out_sz)
+    return false;
+  if (strlcat(out, name, out_sz) >= out_sz)
+    return false;
+  return true;
+}
+
+static bool preview_audio_try_cover_path(const char *path,
+                                         image_document_t *out) {
+  image_kind_t kind = image_kind_for_path(path);
+  if (kind != IMAGE_KIND_JPEG && kind != IMAGE_KIND_PNG)
+    return false;
+  if (!preview_audio_path_exists(path))
+    return false;
+  return image_document_open(path, kind, AUDIO_UI_COVER_MAX_DIM,
+                             AUDIO_UI_COVER_MAX_DIM, out);
+}
+
+static bool preview_audio_load_cover(const char *audio_path,
+                                     const mp3_tags_t *tags,
+                                     image_document_t *out) {
+  if (tags && tags->picture && tags->picture_size > 0 &&
+      tags->picture_type != MP3_PICTURE_NONE) {
+    image_kind_t kind = (tags->picture_type == MP3_PICTURE_PNG)
+                            ? IMAGE_KIND_PNG
+                            : IMAGE_KIND_JPEG;
+    size_t picture_size = tags->picture_size;
+    if (kind == IMAGE_KIND_PNG) {
+      size_t compact = 0;
+      if (image_png_make_single_idat(tags->picture, picture_size, &compact))
+        picture_size = compact;
+    }
+    if (image_document_open_mem(tags->picture, picture_size, kind,
+                                AUDIO_UI_COVER_MAX_DIM,
+                                AUDIO_UI_COVER_MAX_DIM, out))
+      return true;
+  }
+
+  if (!audio_path)
+    return false;
+  char dir[AUDIO_PATH_MAX];
+  const char *slash = strrchr(audio_path, '/');
+  if (!slash) {
+    strlcpy(dir, ".", sizeof(dir));
+  } else {
+    size_t len = (size_t)(slash - audio_path);
+    if (len == 0)
+      len = 1;
+    if (len >= sizeof(dir))
+      return false;
+    memcpy(dir, audio_path, len);
+    dir[len] = '\0';
+  }
+
+  char candidate[AUDIO_PATH_MAX];
+  const char *base = slash ? slash + 1 : audio_path;
+  const char *dot = strrchr(base, '.');
+  size_t base_len = dot ? (size_t)(dot - base) : strlen(base);
+  static const char *const exts[] = {".jpg", ".jpeg", ".png"};
+  if (base_len > 0 && base_len + 8 < sizeof(candidate)) {
+    for (size_t i = 0; i < sizeof(exts) / sizeof(exts[0]); i++) {
+      char name[256];
+      if (base_len >= sizeof(name))
+        break;
+      memcpy(name, base, base_len);
+      name[base_len] = '\0';
+      if (strlcat(name, exts[i], sizeof(name)) >= sizeof(name))
+        continue;
+      if (!preview_audio_cover_join(candidate, sizeof(candidate), dir, name))
+        continue;
+      if (preview_audio_try_cover_path(candidate, out))
+        return true;
+    }
+  }
+
+  static const char *const names[] = {
+      "cover.jpg", "cover.png", "folder.jpg", "folder.png",
+      "album.jpg", "album.png", "front.jpg", "front.png"};
+  for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+    if (!preview_audio_cover_join(candidate, sizeof(candidate), dir, names[i]))
+      continue;
+    if (preview_audio_try_cover_path(candidate, out))
+      return true;
+  }
+  return false;
+}
+
+static void preview_audio_release_cover(void) {
+  audio_ui_clear_cover(&s_ui);
+  image_document_release(&s_cover);
+  s_cover_ready = false;
 }
 
 /* ------------------------------------------------------------------ can_open */
@@ -298,6 +397,11 @@ static void preview_audio_start_track(const char *path) {
       has_tags = mp3_read_tags(path, tags);
   }
 
+  image_document_t new_cover;
+  memset(&new_cover, 0, sizeof(new_cover));
+  bool have_new_cover =
+      preview_audio_load_cover(path, tags, &new_cover);
+
   preview_audio_ensure_session_timer();
   preview_audio_persist_state(true);
   audio_play_file_async(path);
@@ -316,11 +420,28 @@ static void preview_audio_start_track(const char *path) {
   /* parse built-in LRC lyrics */
   preview_audio_lrc_parse(has_tags && tags && tags->lyrics[0] ? tags->lyrics
                                                               : NULL);
-  if (tags)
+  if (tags) {
+    mp3_tags_release(tags);
     platform_free(tags);
+  }
 
   s_last_ti_valid = false;
   audio_ui_reset_track(&s_ui);
+
+  if (have_new_cover)
+    audio_ui_set_cover(&s_ui, new_cover.pixels, new_cover.width,
+                       new_cover.height);
+  else
+    audio_ui_clear_cover(&s_ui);
+  image_document_release(&s_cover);
+  if (have_new_cover) {
+    s_cover = new_cover;
+    s_cover_ready = true;
+  } else {
+    memset(&s_cover, 0, sizeof(s_cover));
+    s_cover_ready = false;
+  }
+
   preview_audio_update_ui(true);
 }
 
@@ -401,6 +522,7 @@ static bool preview_audio_open(const char *path, preview_open_args_t *args) {
 static void preview_audio_reset_session_state(void) {
   audio_playlist_free(&s_pl);
   audio_ui_close(&s_ui);
+  preview_audio_release_cover();
   audio_tag_cache_init(&s_tag_cache);
   preview_audio_drop_session_timer();
   s_current_path[0] = '\0';
@@ -637,6 +759,10 @@ bool preview_audio_restore_foreground(lv_obj_t *screen, lv_group_t *input_group)
   if (!audio_ui_build(&s_ui, screen, title, artist,
                        s_play_mode, eq_preset_name(eq_get_preset())))
     return false;
+  if (s_cover_ready && s_cover.pixels)
+    audio_ui_set_cover(&s_ui, s_cover.pixels, s_cover.width, s_cover.height);
+  else
+    audio_ui_clear_cover(&s_ui);
   s_active = true;
   /* Chrome title always shows the file name (not the ID3 tag title). */
   ui_chrome_set_title(&s_ui.chrome, fm_base_name(s_current_path));

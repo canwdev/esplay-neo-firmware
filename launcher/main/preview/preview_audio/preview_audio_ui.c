@@ -5,6 +5,7 @@
 #endif
 
 #include "preview_audio_lrc.h"
+#include "misc/cache/instance/lv_image_cache.h"
 #include "ui_backlight.h"
 #include "ui_chrome.h"
 #include "ui_font.h"
@@ -70,28 +71,70 @@ bool audio_ui_build(audio_ui_t *ui, lv_obj_t *screen,
   lv_obj_set_style_pad_ver(card, 4, 0);
   lv_obj_set_style_pad_row(card, 2, 0);
 
-  ui->tag_title_label = lv_label_create(card);
+  /* header row: metadata on the left, cover art at top-right */
+  lv_obj_t *header_row = lv_obj_create(card);
+  lv_obj_remove_style_all(header_row);
+  lv_obj_set_size(header_row, LV_PCT(100), AUDIO_UI_COVER_BOX_SIZE);
+  lv_obj_set_flex_flow(header_row, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(header_row, LV_FLEX_ALIGN_START,
+                        LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_obj_set_style_pad_all(header_row, 0, 0);
+  lv_obj_set_style_pad_column(header_row, 4, 0);
+  lv_obj_remove_flag(header_row, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_remove_flag(header_row, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+
+  lv_obj_t *meta_col = lv_obj_create(header_row);
+  lv_obj_remove_style_all(meta_col);
+  lv_obj_set_height(meta_col, LV_PCT(100));
+  lv_obj_set_flex_grow(meta_col, 1);
+  lv_obj_set_flex_flow(meta_col, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_flex_align(meta_col, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START,
+                        LV_FLEX_ALIGN_START);
+  lv_obj_set_style_pad_all(meta_col, 0, 0);
+  lv_obj_set_style_pad_row(meta_col, 2, 0);
+  lv_obj_remove_flag(meta_col, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_remove_flag(meta_col, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+
+  ui->tag_title_label = lv_label_create(meta_col);
   lv_obj_set_width(ui->tag_title_label, LV_PCT(100));
   lv_label_set_long_mode(ui->tag_title_label, LV_LABEL_LONG_MODE_DOTS);
   lv_label_set_text(ui->tag_title_label, title);
   ui_theme_style_label_primary(ui->tag_title_label);
 
-  ui->tag_artist_label = lv_label_create(card);
+  ui->tag_artist_label = lv_label_create(meta_col);
   lv_obj_set_width(ui->tag_artist_label, LV_PCT(100));
   lv_label_set_long_mode(ui->tag_artist_label, LV_LABEL_LONG_MODE_DOTS);
   lv_label_set_text(ui->tag_artist_label, artist);
   ui_theme_style_label_secondary(ui->tag_artist_label);
 
-  /* spacer between artist and tech info */
-  lv_obj_t *card_gap = lv_obj_create(card);
-  lv_obj_remove_style_all(card_gap);
-  lv_obj_set_height(card_gap, 6);
-
-  ui->tech_label = lv_label_create(card);
+  ui->tech_label = lv_label_create(meta_col);
   lv_obj_set_width(ui->tech_label, LV_PCT(100));
   lv_label_set_long_mode(ui->tech_label, LV_LABEL_LONG_MODE_SCROLL_CIRCULAR);
   lv_label_set_text(ui->tech_label, "");
   ui_theme_style_label_secondary(ui->tech_label);
+
+  ui->cover_box = lv_obj_create(header_row);
+  lv_obj_remove_style_all(ui->cover_box);
+  ui_theme_style_panel(ui->cover_box);
+  lv_obj_set_size(ui->cover_box, AUDIO_UI_COVER_BOX_SIZE,
+                  AUDIO_UI_COVER_BOX_SIZE);
+  lv_obj_set_style_pad_all(ui->cover_box, 0, 0);
+  lv_obj_set_style_radius(ui->cover_box, 2, 0);
+  lv_obj_remove_flag(ui->cover_box, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_remove_flag(ui->cover_box, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+
+  ui->cover_img = lv_image_create(ui->cover_box);
+  lv_obj_set_size(ui->cover_img, LV_PCT(100), LV_PCT(100));
+  lv_image_set_inner_align(ui->cover_img, LV_IMAGE_ALIGN_CENTER);
+  lv_obj_add_flag(ui->cover_img, LV_OBJ_FLAG_HIDDEN);
+
+  ui->cover_placeholder = lv_label_create(ui->cover_box);
+  lv_label_set_text(ui->cover_placeholder, LV_SYMBOL_AUDIO);
+  lv_obj_set_style_text_font(ui->cover_placeholder, ui_font_icon(), 0);
+  ui_theme_style_label_accent(ui->cover_placeholder);
+  lv_obj_center(ui->cover_placeholder);
+  ui->cover_has = false;
+  memset(&ui->cover_dsc, 0, sizeof(ui->cover_dsc));
 
   /* clipped lyric viewport: 1 line above + current (up to 2 lines) + 1 below */
   ui->lyric_viewport = lv_obj_create(card);
@@ -262,6 +305,49 @@ void audio_ui_set_volume(audio_ui_t *ui, uint8_t volume) {
   ui->last_vol = volume;
   if (lv_obj_is_valid(ui->vol_pct_label))
     lv_label_set_text_fmt(ui->vol_pct_label, "%u%%", volume);
+}
+
+void audio_ui_clear_cover(audio_ui_t *ui) {
+  if (!ui)
+    return;
+  if (ui->cover_img && lv_obj_is_valid(ui->cover_img)) {
+    if (ui->cover_has)
+      lv_image_cache_drop(&ui->cover_dsc);
+    lv_image_set_src(ui->cover_img, NULL);
+    lv_obj_add_flag(ui->cover_img, LV_OBJ_FLAG_HIDDEN);
+  }
+  if (ui->cover_placeholder && lv_obj_is_valid(ui->cover_placeholder))
+    lv_obj_remove_flag(ui->cover_placeholder, LV_OBJ_FLAG_HIDDEN);
+  ui->cover_has = false;
+}
+
+void audio_ui_set_cover(audio_ui_t *ui, const void *pixels, int32_t width,
+                        int32_t height) {
+  if (!ui || !pixels || width <= 0 || height <= 0) {
+    audio_ui_clear_cover(ui);
+    return;
+  }
+  if (!ui->cover_img || !lv_obj_is_valid(ui->cover_img)) {
+    audio_ui_clear_cover(ui);
+    return;
+  }
+  if (ui->cover_has)
+    lv_image_cache_drop(&ui->cover_dsc);
+  memset(&ui->cover_dsc, 0, sizeof(ui->cover_dsc));
+  ui->cover_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+  ui->cover_dsc.header.cf = LV_COLOR_FORMAT_RGB565;
+  ui->cover_dsc.header.w = (uint32_t)width;
+  ui->cover_dsc.header.h = (uint32_t)height;
+  ui->cover_dsc.header.stride = (uint32_t)width * 2u;
+  ui->cover_dsc.header.flags = 0;
+  ui->cover_dsc.data_size = (uint32_t)(width * height * 2);
+  ui->cover_dsc.data = (const uint8_t *)pixels;
+  lv_image_cache_drop(&ui->cover_dsc);
+  lv_image_set_src(ui->cover_img, &ui->cover_dsc);
+  lv_obj_remove_flag(ui->cover_img, LV_OBJ_FLAG_HIDDEN);
+  if (ui->cover_placeholder && lv_obj_is_valid(ui->cover_placeholder))
+    lv_obj_add_flag(ui->cover_placeholder, LV_OBJ_FLAG_HIDDEN);
+  ui->cover_has = true;
 }
 
 static void audio_lyric_row_style(lv_obj_t *row, bool active) {
@@ -759,6 +845,10 @@ void audio_ui_close(audio_ui_t *ui) {
   ui->vol_pct_label    = NULL;
   ui->mode_label       = NULL;
   ui->eq_label         = NULL;
+  audio_ui_clear_cover(ui);
+  ui->cover_box        = NULL;
+  ui->cover_img        = NULL;
+  ui->cover_placeholder = NULL;
   lv_anim_delete(ui, audio_lyric_anim_cb);
   ui->lyric_anim_running = false;
   ui->lyric_anim_mask    = 0;

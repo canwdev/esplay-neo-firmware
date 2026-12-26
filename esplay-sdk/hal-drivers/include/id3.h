@@ -12,16 +12,27 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+typedef enum {
+  MP3_PICTURE_NONE = 0,
+  MP3_PICTURE_JPEG,
+  MP3_PICTURE_PNG,
+} mp3_picture_type_t;
 
 typedef struct {
   char title[128];
   char artist[128];
   char album[128];
   char lyrics[8192];  /* USLT / ULT frame text, may contain LRC timestamps */
+  uint8_t *picture;   /* Embedded APIC image bytes (malloc'd), may be NULL */
+  size_t picture_size;
+  mp3_picture_type_t picture_type;
+  uint8_t picture_id3_type; /* ID3 APIC picture type (3 = front cover) */
 } mp3_tags_t;
 
 /**
@@ -31,6 +42,9 @@ typedef struct {
  * @return true if at least one tag field was populated.
  */
 bool mp3_read_tags(const char *path, mp3_tags_t *out);
+
+/** Release any embedded picture owned by @a tags (does not free @a tags). */
+void mp3_tags_release(mp3_tags_t *tags);
 
 #ifdef __cplusplus
 }

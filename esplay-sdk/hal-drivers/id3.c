@@ -13,6 +13,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef ESP_PLATFORM
+#include "esp_heap_caps.h"
+#endif
+
 /* ---- platform fopen (UTF-8 paths on Windows) ------------------------- */
 #ifdef _WIN32
 #include <windows.h>
@@ -30,6 +34,156 @@ static FILE *id3_fopen(const char *path, const char *mode) {
 #endif
 
 /* ------------------------------------------------------------------ helpers */
+
+#define MP3_PICTURE_MAX_BYTES (3u * 1024u * 1024u)
+#define MP3_APIC_MAX_DESCRIPTION_BYTES 4096u
+
+static void *id3_picture_alloc(size_t size) {
+#ifdef ESP_PLATFORM
+  void *p = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (p)
+    return p;
+#endif
+  return malloc(size);
+}
+
+static bool ascii_contains_ci(const char *s, const char *needle) {
+  if (!s || !needle || !needle[0])
+    return false;
+  size_t nlen = strlen(needle);
+  size_t slen = strlen(s);
+  if (nlen > slen)
+    return false;
+  for (size_t i = 0; i + nlen <= slen; i++) {
+    size_t j = 0;
+    for (; j < nlen; j++) {
+      char a = s[i + j];
+      char b = needle[j];
+      if (a >= 'A' && a <= 'Z')
+        a = (char)(a - 'A' + 'a');
+      if (b >= 'A' && b <= 'Z')
+        b = (char)(b - 'A' + 'a');
+      if (a != b)
+        break;
+    }
+    if (j == nlen)
+      return true;
+  }
+  return false;
+}
+
+/* Parse an ID3v2.3/2.4 APIC frame and extract the embedded JPEG/PNG bytes. */
+static bool read_apic_frame(FILE *f, uint32_t fsize, mp3_tags_t *out) {
+  if (!f || !out || fsize < 6 ||
+      fsize > MP3_PICTURE_MAX_BYTES + MP3_APIC_MAX_DESCRIPTION_BYTES)
+    return false;
+
+  long frame_start = ftell(f);
+  if (frame_start < 0)
+    return false;
+  long frame_end = frame_start + (long)fsize;
+
+  uint8_t enc = 0;
+  if (fread(&enc, 1, 1, f) != 1)
+    return false;
+
+  char mime[48];
+  size_t mi = 0;
+  for (;;) {
+    uint8_t c;
+    if (fread(&c, 1, 1, f) != 1)
+      return false;
+    if (c == 0)
+      break;
+    if (mi + 1 < sizeof(mime))
+      mime[mi++] = (char)c;
+  }
+  mime[mi] = '\0';
+
+  uint8_t pic_type = 0;
+  if (fread(&pic_type, 1, 1, f) != 1)
+    return false;
+
+  if (enc == 0x01 || enc == 0x02) {
+    bool terminated = false;
+    for (uint32_t i = 0; i + 1 < MP3_APIC_MAX_DESCRIPTION_BYTES; i += 2) {
+      uint8_t b[2];
+      if (fread(b, 1, 2, f) != 2)
+        return false;
+      if (b[0] == 0 && b[1] == 0) {
+        terminated = true;
+        break;
+      }
+    }
+    if (!terminated)
+      return false;
+  } else {
+    bool terminated = false;
+    for (uint32_t i = 0; i < MP3_APIC_MAX_DESCRIPTION_BYTES; i++) {
+      uint8_t b;
+      if (fread(&b, 1, 1, f) != 1)
+        return false;
+      if (b == 0) {
+        terminated = true;
+        break;
+      }
+    }
+    if (!terminated)
+      return false;
+  }
+
+  long data_pos = ftell(f);
+  if (data_pos < 0 || data_pos >= frame_end)
+    return false;
+  size_t data_len = (size_t)(frame_end - data_pos);
+  if (data_len == 0 || data_len > MP3_PICTURE_MAX_BYTES)
+    return false;
+
+  uint8_t sig[8] = {0};
+  size_t sig_n = data_len < sizeof(sig) ? data_len : sizeof(sig);
+  if (fread(sig, 1, sig_n, f) != sig_n)
+    return false;
+
+  mp3_picture_type_t kind = MP3_PICTURE_NONE;
+  static const uint8_t png_sig[8] = {0x89, 0x50, 0x4e, 0x47,
+                                     0x0d, 0x0a, 0x1a, 0x0a};
+  if (sig_n >= 8 && memcmp(sig, png_sig, 8) == 0) {
+    kind = MP3_PICTURE_PNG;
+  } else if (sig_n >= 2 && sig[0] == 0xFF && sig[1] == 0xD8) {
+    kind = MP3_PICTURE_JPEG;
+  } else if (ascii_contains_ci(mime, "png")) {
+    kind = MP3_PICTURE_PNG;
+  } else if (ascii_contains_ci(mime, "jpeg") ||
+             ascii_contains_ci(mime, "jpg")) {
+    kind = MP3_PICTURE_JPEG;
+  }
+  if (kind == MP3_PICTURE_NONE)
+    return false;
+
+  /* Keep the front cover (type 3) if present, otherwise the first picture. */
+  if (out->picture) {
+    if (out->picture_id3_type == 3 && pic_type != 3)
+      return false;
+    if (out->picture_id3_type != 3 && pic_type != 3)
+      return false;
+  }
+
+  uint8_t *picture = (uint8_t *)id3_picture_alloc(data_len);
+  if (!picture)
+    return false;
+  if (fseek(f, data_pos, SEEK_SET) != 0 ||
+      fread(picture, 1, data_len, f) != data_len) {
+    free(picture);
+    return false;
+  }
+
+  free(out->picture);
+  out->picture = picture;
+  out->picture_size = data_len;
+  out->picture_type = kind;
+  out->picture_id3_type = pic_type;
+  return true;
+}
 
 static uint32_t synchsafe_u32(const uint8_t *p) {
   return ((uint32_t)(p[0] & 0x7Fu) << 21) | ((uint32_t)(p[1] & 0x7Fu) << 14) |
@@ -252,6 +406,15 @@ static bool read_id3v2(FILE *f, mp3_tags_t *out) {
     if (fsize == 0 || offset + fsize > end)
       break;
 
+    if (ver >= 3 && memcmp(fhdr, "APIC", 4) == 0) {
+      if (read_apic_frame(f, fsize, out))
+        found = true;
+      if (fseek(f, (long)(offset + fsize), SEEK_SET) != 0)
+        break;
+      offset += fsize;
+      continue;
+    }
+
     char *dest = NULL;
     size_t dest_sz = 0;
     bool is_lyrics = false;
@@ -333,6 +496,16 @@ static bool read_id3v2(FILE *f, mp3_tags_t *out) {
 }
 
 /* ------------------------------------------------------------------ public */
+
+void mp3_tags_release(mp3_tags_t *tags) {
+  if (!tags)
+    return;
+  free(tags->picture);
+  tags->picture = NULL;
+  tags->picture_size = 0;
+  tags->picture_type = MP3_PICTURE_NONE;
+  tags->picture_id3_type = 0;
+}
 
 bool mp3_read_tags(const char *path, mp3_tags_t *out) {
   if (!path || !out)

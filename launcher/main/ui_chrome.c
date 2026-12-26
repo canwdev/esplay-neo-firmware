@@ -22,7 +22,7 @@ static bool s_last_battery_valid;
 static const char *ui_chrome_battery_symbol(const hal_battery_t *bat) {
   if (bat->charging)
     return LV_SYMBOL_CHARGE;
-  if (bat->percentage > 75)
+  if (bat->full || bat->percentage > 75)
     return LV_SYMBOL_BATTERY_FULL;
   if (bat->percentage > 50)
     return LV_SYMBOL_BATTERY_3;

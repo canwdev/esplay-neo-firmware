@@ -16,6 +16,10 @@
 #include "libs/tjpgd/tjpgd.h"
 #include "libs/gif/AnimatedGIF/src/AnimatedGIF.h"
 
+#ifdef ESP_PLATFORM
+#include "miniz.h"
+#endif
+
 /* Decode-only lodepng compiled into this translation unit with PSRAM-friendly
  * allocators. This avoids modifying the managed LVGL component and keeps the
  * decoder's large RGBA buffers out of internal RAM. */
@@ -61,6 +65,9 @@ static const char *TAG = "preview_image";
 
 typedef struct {
   FILE *file;
+  const uint8_t *mem;
+  size_t mem_len;
+  size_t mem_pos;
   uint16_t *dst;
   int32_t src_w;
   int32_t src_h;
@@ -201,7 +208,20 @@ static inline uint16_t image_rgb565(uint8_t r, uint8_t g, uint8_t b) {
 
 static size_t jpeg_input_cb(JDEC *jd, uint8_t *buff, size_t ndata) {
   jpeg_decode_ctx_t *ctx = (jpeg_decode_ctx_t *)jd->device;
-  if (!ctx || !ctx->file)
+  if (!ctx)
+    return 0;
+  if (ctx->mem) {
+    size_t remain = ctx->mem_len > ctx->mem_pos ? ctx->mem_len - ctx->mem_pos : 0;
+    if (ndata > remain)
+      ndata = remain;
+    if (ndata == 0)
+      return 0;
+    if (buff)
+      memcpy(buff, ctx->mem + ctx->mem_pos, ndata);
+    ctx->mem_pos += ndata;
+    return ndata;
+  }
+  if (!ctx->file)
     return 0;
   if (buff)
     return fread(buff, 1, ndata, ctx->file);
@@ -265,6 +285,49 @@ static int jpeg_output_cb(JDEC *jd, void *bitmap, JRECT *rect) {
   return 1;
 }
 
+static bool image_decode_jpeg_prepared(JDEC *jd, jpeg_decode_ctx_t *ctx,
+                                       int32_t max_w, int32_t max_h,
+                                       image_document_t *doc,
+                                       const char *label) {
+  ctx->src_w = (int32_t)jd->width;
+  ctx->src_h = (int32_t)jd->height;
+  if (ctx->src_w <= 0 || ctx->src_h <= 0) {
+    platform_log(PLATFORM_LOG_WARN, TAG, "invalid jpeg size: %s", label);
+    return false;
+  }
+  image_fit_dimensions(ctx->src_w, ctx->src_h, max_w, max_h, &ctx->dst_w,
+                       &ctx->dst_h);
+  size_t pixels_count = (size_t)ctx->dst_w * (size_t)ctx->dst_h;
+  ctx->dst = (uint16_t *)platform_malloc_prefer_psram(
+      pixels_count * sizeof(uint16_t));
+  if (!ctx->dst) {
+    platform_log(PLATFORM_LOG_ERROR, TAG,
+                 "jpeg target alloc failed %dx%d -> %dx%d free=%lu",
+                 (int)ctx->src_w, (int)ctx->src_h, (int)ctx->dst_w,
+                 (int)ctx->dst_h, (unsigned long)platform_free_heap());
+    return false;
+  }
+  JRESULT rc = jd_decomp(jd, jpeg_output_cb, 0);
+  if (rc != JDR_OK) {
+    platform_log(PLATFORM_LOG_WARN, TAG, "jpeg decode failed rc=%d: %s",
+                 (int)rc, label);
+    platform_free(ctx->dst);
+    return false;
+  }
+  memset(doc, 0, sizeof(*doc));
+  doc->pixels = ctx->dst;
+  doc->width = ctx->dst_w;
+  doc->height = ctx->dst_h;
+  doc->source_width = ctx->src_w;
+  doc->source_height = ctx->src_h;
+  doc->kind = IMAGE_KIND_JPEG;
+  doc->frame_delay_ms = 0;
+  platform_log(PLATFORM_LOG_INFO, TAG,
+               "jpeg %dx%d -> %dx%d: %s", (int)ctx->src_w, (int)ctx->src_h,
+               (int)ctx->dst_w, (int)ctx->dst_h, label);
+  return true;
+}
+
 static bool image_open_jpeg(const char *path, int32_t max_w, int32_t max_h,
                             image_document_t *doc) {
   FILE *file = image_fopen(path, "rb");
@@ -316,51 +379,57 @@ static bool image_open_jpeg(const char *path, int32_t max_w, int32_t max_h,
     return false;
   }
 
-  ctx.src_w = (int32_t)jd.width;
-  ctx.src_h = (int32_t)jd.height;
-  if (ctx.src_w <= 0 || ctx.src_h <= 0) {
-    platform_log(PLATFORM_LOG_WARN, TAG, "invalid jpeg size: %s", path);
-    platform_free(pool);
-    fclose(file);
-    return false;
-  }
-  image_fit_dimensions(ctx.src_w, ctx.src_h, max_w, max_h, &ctx.dst_w,
-                       &ctx.dst_h);
-  size_t pixels_count = (size_t)ctx.dst_w * (size_t)ctx.dst_h;
-  ctx.dst = (uint16_t *)platform_malloc_prefer_psram(
-      pixels_count * sizeof(uint16_t));
-  if (!ctx.dst) {
-    platform_log(PLATFORM_LOG_ERROR, TAG,
-                 "jpeg target alloc failed %dx%d -> %dx%d free=%lu", (int)ctx.src_w,
-                 (int)ctx.src_h, (int)ctx.dst_w, (int)ctx.dst_h,
-                 (unsigned long)platform_free_heap());
-    platform_free(pool);
-    fclose(file);
-    return false;
-  }
-
-  rc = jd_decomp(&jd, jpeg_output_cb, 0);
+  bool ok = image_decode_jpeg_prepared(&jd, &ctx, max_w, max_h, doc, path);
   platform_free(pool);
   fclose(file);
-  if (rc != JDR_OK) {
-    platform_log(PLATFORM_LOG_WARN, TAG, "jpeg decode failed rc=%d: %s",
-                 (int)rc, path);
-    platform_free(ctx.dst);
+  return ok;
+}
+
+static bool image_open_jpeg_mem(const uint8_t *data, size_t len, int32_t max_w,
+                                int32_t max_h, image_document_t *doc) {
+  if (!data || len == 0)
+    return false;
+  uint8_t *pool = (uint8_t *)platform_malloc(IMAGE_JPEG_WORK_POOL_BYTES);
+  if (!pool) {
+    platform_log(PLATFORM_LOG_ERROR, TAG, "jpeg work pool alloc failed");
     return false;
   }
-
-  memset(doc, 0, sizeof(*doc));
-  doc->pixels = ctx.dst;
-  doc->width = ctx.dst_w;
-  doc->height = ctx.dst_h;
-  doc->source_width = ctx.src_w;
-  doc->source_height = ctx.src_h;
-  doc->kind = IMAGE_KIND_JPEG;
-  doc->frame_delay_ms = 0;
-  platform_log(PLATFORM_LOG_INFO, TAG,
-               "jpeg %dx%d -> %dx%d: %s", (int)ctx.src_w, (int)ctx.src_h,
-               (int)ctx.dst_w, (int)ctx.dst_h, path);
-  return true;
+  jpeg_decode_ctx_t ctx;
+  memset(&ctx, 0, sizeof(ctx));
+  ctx.mem = data;
+  ctx.mem_len = len;
+  JDEC jd;
+  JRESULT rc = jd_prepare(&jd, jpeg_input_cb, pool,
+                          IMAGE_JPEG_WORK_POOL_BYTES, &ctx);
+  if (rc != JDR_OK) {
+    platform_free(pool);
+    if (rc == JDR_FMT3) {
+      uint16_t *pixels = NULL;
+      int32_t dst_w = 0, dst_h = 0, src_w = 0, src_h = 0;
+      if (preview_jpeg_progressive_decode_mem(data, len, max_w, max_h,
+                                              &pixels, &dst_w, &dst_h, &src_w,
+                                              &src_h)) {
+        memset(doc, 0, sizeof(*doc));
+        doc->pixels = pixels;
+        doc->width = dst_w;
+        doc->height = dst_h;
+        doc->source_width = src_w;
+        doc->source_height = src_h;
+        doc->kind = IMAGE_KIND_JPEG;
+        platform_log(PLATFORM_LOG_INFO, TAG,
+                     "embedded jpeg fallback %dx%d -> %dx%d", (int)src_w,
+                     (int)src_h, (int)dst_w, (int)dst_h);
+        return true;
+      }
+    }
+    platform_log(PLATFORM_LOG_WARN, TAG,
+                 "embedded jpeg prepare failed rc=%d", (int)rc);
+    return false;
+  }
+  bool ok = image_decode_jpeg_prepared(&jd, &ctx, max_w, max_h, doc,
+                                       "embedded jpeg");
+  platform_free(pool);
+  return ok;
 }
 
 /* -------------------------------------------------------------------- PNG */
@@ -524,6 +593,451 @@ static bool image_open_png(const char *path, int32_t max_w, int32_t max_h,
   return true;
 }
 
+
+static uint32_t image_png_crc32(uint32_t crc, const uint8_t *data, size_t len) {
+  static uint32_t table[256];
+  static bool table_ready = false;
+  if (!table_ready) {
+    for (uint32_t n = 0; n < 256; n++) {
+      uint32_t c = n;
+      for (int k = 0; k < 8; k++)
+        c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+      table[n] = c;
+    }
+    table_ready = true;
+  }
+  for (size_t i = 0; i < len; i++)
+    crc = table[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
+  return crc;
+}
+
+bool image_png_make_single_idat(uint8_t *data, size_t size, size_t *out_size) {
+  if (!data || size < 33 || !out_size)
+    return false;
+  static const uint8_t png_sig[8] = {0x89, 0x50, 0x4e, 0x47,
+                                     0x0d, 0x0a, 0x1a, 0x0a};
+  if (memcmp(data, png_sig, 8) != 0 || memcmp(data + 12, "IHDR", 4) != 0)
+    return false;
+
+  /* Count IDAT chunks first: if there is only one, keep the file untouched. */
+  size_t pos = 33;
+  int idat_count = 0;
+  uint64_t total_payload = 0;
+  while (pos + 12 <= size) {
+    uint32_t len = image_be32(data + pos);
+    if (len > size - pos - 12)
+      return false;
+    if (memcmp(data + pos + 4, "IDAT", 4) == 0) {
+      idat_count++;
+      total_payload += len;
+    } else if (memcmp(data + pos + 4, "IEND", 4) == 0) {
+      break;
+    }
+    pos += 12 + (size_t)len;
+  }
+  if (idat_count == 0)
+    return false;
+  if (idat_count == 1) {
+    *out_size = size;
+    return true;
+  }
+  if (total_payload > (uint64_t)size)
+    return false;
+
+  /* Compact all IDAT chunks in-place after IHDR. Destination stays behind
+   * source, so sequential memmove is safe. */
+  pos = 33;
+  size_t dst = 41; /* 8 sig + 25 IHDR + 8 IDAT header */
+  uint32_t crc = 0xFFFFFFFFu;
+  const uint8_t idat_type[4] = {'I', 'D', 'A', 'T'};
+  crc = image_png_crc32(crc, idat_type, 4);
+  while (pos + 12 <= size) {
+    uint32_t len = image_be32(data + pos);
+    if (len > size - pos - 12)
+      return false;
+    const uint8_t *type = data + pos + 4;
+    if (memcmp(type, "IDAT", 4) == 0) {
+      const uint8_t *src = data + pos + 8;
+      memmove(data + dst, src, len);
+      crc = image_png_crc32(crc, data + dst, len);
+      dst += len;
+    } else if (memcmp(type, "IEND", 4) == 0) {
+      break;
+    }
+    pos += 12 + (size_t)len;
+  }
+  if (dst + 16 > size)
+    return false;
+  uint32_t plen = (uint32_t)(dst - 41);
+  data[33] = (uint8_t)(plen >> 24);
+  data[34] = (uint8_t)(plen >> 16);
+  data[35] = (uint8_t)(plen >> 8);
+  data[36] = (uint8_t)plen;
+  memcpy(data + 37, "IDAT", 4);
+  crc = ~crc;
+  data[dst + 0] = (uint8_t)(crc >> 24);
+  data[dst + 1] = (uint8_t)(crc >> 16);
+  data[dst + 2] = (uint8_t)(crc >> 8);
+  data[dst + 3] = (uint8_t)crc;
+  dst += 4;
+  static const uint8_t iend[12] = {0, 0, 0, 0, 'I', 'E', 'N', 'D',
+                                   0xAE, 0x42, 0x60, 0x82};
+  memcpy(data + dst, iend, sizeof(iend));
+  dst += sizeof(iend);
+  *out_size = dst;
+  return true;
+}
+
+typedef struct {
+  const uint8_t *row_prev;
+  uint8_t *prev_buf;
+  uint8_t *cur_buf;
+  uint8_t *dst;
+  int32_t src_w;
+  int32_t src_h;
+  int32_t dst_w;
+  int32_t dst_h;
+  int32_t channels;
+  uint8_t color_type;
+  size_t row_bytes;
+  size_t row_fill;
+  int32_t y;
+  int32_t next_dy;
+} png_thumb_ctx_t;
+
+static inline uint8_t png_paeth(uint8_t a, uint8_t b, uint8_t c) {
+  int p = (int)a + (int)b - (int)c;
+  int pa = p >= a ? p - a : a - p;
+  int pb = p >= b ? p - b : b - p;
+  int pc = p >= c ? p - c : c - p;
+  if (pa <= pb && pa <= pc)
+    return a;
+  if (pb <= pc)
+    return b;
+  return c;
+}
+
+static bool png_thumb_process_row(png_thumb_ctx_t *c) {
+  uint8_t filter = c->cur_buf[0];
+  uint8_t *cur = c->cur_buf + 1;
+  const uint8_t *prev = c->prev_buf + 1;
+  size_t bpp = (size_t)c->channels;
+  size_t n = c->row_bytes;
+  if (filter == 1) {
+    for (size_t i = bpp; i < n; i++)
+      cur[i] = (uint8_t)(cur[i] + cur[i - bpp]);
+  } else if (filter == 2) {
+    for (size_t i = 0; i < n; i++)
+      cur[i] = (uint8_t)(cur[i] + prev[i]);
+  } else if (filter == 3) {
+    for (size_t i = 0; i < n; i++) {
+      uint8_t left = (i >= bpp) ? cur[i - bpp] : 0;
+      cur[i] = (uint8_t)(cur[i] + (((unsigned)left + prev[i]) >> 1));
+    }
+  } else if (filter == 4) {
+    for (size_t i = 0; i < n; i++) {
+      uint8_t left = (i >= bpp) ? cur[i - bpp] : 0;
+      uint8_t up_left = (i >= bpp) ? prev[i - bpp] : 0;
+      cur[i] = (uint8_t)(cur[i] + png_paeth(left, prev[i], up_left));
+    }
+  } else if (filter != 0) {
+    return false;
+  }
+
+  while (c->next_dy < c->dst_h &&
+         (int64_t)c->y * c->dst_h / c->src_h == c->next_dy) {
+    uint16_t *drow = (uint16_t *)(c->dst + (size_t)c->next_dy *
+                                              (size_t)c->dst_w * 2u);
+    for (int32_t dx = 0; dx < c->dst_w; dx++) {
+      int32_t sx = (int32_t)(((int64_t)dx * c->src_w) / c->dst_w);
+      const uint8_t *p = cur + (size_t)sx * (size_t)c->channels;
+      uint8_t r, g, b, a = 255;
+      if (c->color_type == 6) {
+        r = p[0]; g = p[1]; b = p[2]; a = p[3];
+      } else if (c->color_type == 2) {
+        r = p[0]; g = p[1]; b = p[2];
+      } else if (c->color_type == 4) {
+        r = g = b = p[0]; a = p[1];
+      } else {
+        r = g = b = p[0];
+      }
+      if (a != 255) {
+        r = (uint8_t)(((unsigned)r * (unsigned)a) / 255u);
+        g = (uint8_t)(((unsigned)g * (unsigned)a) / 255u);
+        b = (uint8_t)(((unsigned)b * (unsigned)a) / 255u);
+      }
+      drow[dx] = image_rgb565(r, g, b);
+    }
+    c->next_dy++;
+  }
+  return true;
+}
+
+static bool png_thumb_feed(png_thumb_ctx_t *c, const uint8_t *buf, size_t len) {
+  while (len > 0) {
+    if (c->y >= c->src_h)
+      return true;
+    size_t need = c->row_bytes + 1 - c->row_fill;
+    size_t take = len < need ? len : need;
+    memcpy(c->cur_buf + c->row_fill, buf, take);
+    c->row_fill += take;
+    buf += take;
+    len -= take;
+    if (c->row_fill == c->row_bytes + 1) {
+      if (!png_thumb_process_row(c))
+        return false;
+      uint8_t *tmp = c->prev_buf;
+      c->prev_buf = c->cur_buf;
+      c->cur_buf = tmp;
+      c->row_fill = 0;
+      c->y++;
+    }
+  }
+  return true;
+}
+
+#ifdef ESP_PLATFORM
+static int png_thumb_tinfl_cb(const void *buf, int len, void *user) {
+  return png_thumb_feed((png_thumb_ctx_t *)user, (const uint8_t *)buf,
+                        (size_t)len)
+             ? 1
+             : 0;
+}
+#endif
+
+static bool image_open_png_mem_stream(const uint8_t *data, size_t file_size,
+                                      uint32_t src_w, uint32_t src_h,
+                                      uint32_t color_type, int32_t max_w,
+                                      int32_t max_h, image_document_t *doc) {
+  uint32_t channels = 0;
+  if (color_type == 0)
+    channels = 1;
+  else if (color_type == 2)
+    channels = 3;
+  else if (color_type == 4)
+    channels = 2;
+  else if (color_type == 6)
+    channels = 4;
+  else
+    return false;
+  if (data[24] != 8 || data[26] != 0 || data[27] != 0 || data[28] != 0)
+    return false;
+  if (src_w == 0 || src_h == 0 || src_w > 8192 || src_h > 8192)
+    return false;
+
+  /* Locate IDAT payload (image_png_make_single_idat must have coalesced). */
+  const uint8_t *idat = NULL;
+  size_t idat_len = 0;
+  size_t pos = 33;
+  while (pos + 12 <= file_size) {
+    uint32_t len = image_be32(data + pos);
+    if (len > file_size - pos - 12)
+      return false;
+    if (memcmp(data + pos + 4, "IDAT", 4) == 0) {
+      if (idat)
+        return false; /* uncoalesced multi-IDAT not supported */
+      idat = data + pos + 8;
+      idat_len = len;
+    } else if (memcmp(data + pos + 4, "IEND", 4) == 0) {
+      break;
+    }
+    pos += 12 + (size_t)len;
+  }
+  if (!idat || idat_len == 0)
+    return false;
+
+  int32_t dst_w = 0, dst_h = 0;
+  image_fit_dimensions((int32_t)src_w, (int32_t)src_h, max_w, max_h, &dst_w,
+                       &dst_h);
+  size_t row_bytes = (size_t)src_w * (size_t)channels;
+  if (row_bytes > 131072u)
+    return false;
+  uint64_t dst_bytes = (uint64_t)dst_w * (uint64_t)dst_h * 2u;
+  uint64_t total_need = dst_bytes + 2u * (row_bytes + 1u) + 64u * 1024u +
+                        IMAGE_DECODE_MEM_RESERVE;
+  uint64_t largest_need = row_bytes + 1u;
+  if (!image_memory_ok(total_need, largest_need))
+    return false;
+
+  uint8_t *dst = (uint8_t *)platform_malloc_prefer_psram((size_t)dst_bytes);
+  if (!dst)
+    return false;
+  uint8_t *buf1 = (uint8_t *)platform_malloc_prefer_psram(row_bytes + 1);
+  uint8_t *buf2 = (uint8_t *)platform_malloc_prefer_psram(row_bytes + 1);
+  if (!buf1 || !buf2) {
+    platform_free(buf1);
+    platform_free(buf2);
+    platform_free(dst);
+    return false;
+  }
+  memset(buf1, 0, row_bytes + 1);
+  memset(buf2, 0, row_bytes + 1);
+
+  png_thumb_ctx_t ctx;
+  memset(&ctx, 0, sizeof(ctx));
+  ctx.prev_buf = buf1;
+  ctx.cur_buf = buf2;
+  ctx.dst = dst;
+  ctx.src_w = (int32_t)src_w;
+  ctx.src_h = (int32_t)src_h;
+  ctx.dst_w = dst_w;
+  ctx.dst_h = dst_h;
+  ctx.channels = (int32_t)channels;
+  ctx.color_type = (uint8_t)color_type;
+  ctx.row_bytes = row_bytes;
+
+  bool ok = false;
+#ifdef ESP_PLATFORM
+  size_t zlen = idat_len;
+  int rc = tinfl_decompress_mem_to_callback(idat, &zlen, png_thumb_tinfl_cb,
+                                             &ctx,
+                                             TINFL_FLAG_PARSE_ZLIB_HEADER);
+  ok = (rc == 1) && ctx.y == ctx.src_h && ctx.next_dy == ctx.dst_h;
+#else
+  (void)png_thumb_feed;
+  unsigned char *raw = NULL;
+  size_t raw_size = 0;
+  LodePNGDecompressSettings settings;
+  lodepng_decompress_settings_init(&settings);
+  unsigned err = lodepng_zlib_decompress(&raw, &raw_size, idat, idat_len,
+                                         &settings);
+  if (err == 0 && raw) {
+    ok = png_thumb_feed(&ctx, raw, raw_size) &&
+         ctx.y == ctx.src_h && ctx.next_dy == ctx.dst_h;
+  }
+  free(raw);
+#endif
+  platform_free(buf1);
+  platform_free(buf2);
+  if (!ok) {
+    platform_free(dst);
+    return false;
+  }
+  memset(doc, 0, sizeof(*doc));
+  doc->pixels = (uint16_t *)dst;
+  doc->width = dst_w;
+  doc->height = dst_h;
+  doc->source_width = (int32_t)src_w;
+  doc->source_height = (int32_t)src_h;
+  doc->kind = IMAGE_KIND_PNG;
+  doc->frame_delay_ms = 0;
+  platform_log(PLATFORM_LOG_INFO, TAG,
+               "embedded png streamed %ux%u -> %dx%d", (unsigned)src_w,
+               (unsigned)src_h, dst_w, dst_h);
+  return true;
+}
+
+static bool image_open_png_mem(const uint8_t *data, size_t file_size,
+                               int32_t max_w, int32_t max_h,
+                               image_document_t *doc) {
+  if (!data)
+    return false;
+  if (file_size < 29 || file_size > IMAGE_PNG_MAX_FILE_BYTES) {
+    platform_log(PLATFORM_LOG_WARN, TAG, "embedded png bad size=%llu",
+                 (unsigned long long)file_size);
+    return false;
+  }
+  const uint8_t *header = data;
+  static const uint8_t png_sig[8] = {0x89, 0x50, 0x4e, 0x47,
+                                     0x0d, 0x0a, 0x1a, 0x0a};
+  if (memcmp(header, png_sig, sizeof(png_sig)) != 0 ||
+      memcmp(header + 12, "IHDR", 4) != 0) {
+    platform_log(PLATFORM_LOG_WARN, TAG, "embedded png invalid header");
+    return false;
+  }
+  uint32_t src_w = image_be32(header + 16);
+  uint32_t src_h = image_be32(header + 20);
+  uint32_t color_type = header[25];
+  uint64_t src_pixels = (uint64_t)src_w * (uint64_t)src_h;
+  if (src_w == 0 || src_h == 0 || src_w > 65535u || src_h > 65535u) {
+    return false;
+  }
+  if (src_pixels > IMAGE_PNG_MAX_SOURCE_PIXELS) {
+    return image_open_png_mem_stream(data, file_size, src_w, src_h,
+                                     color_type, max_w, max_h, doc);
+  }
+  int32_t dst_w = 0, dst_h = 0;
+  image_fit_dimensions((int32_t)src_w, (int32_t)src_h, max_w, max_h, &dst_w,
+                       &dst_h);
+  uint64_t dst_pixels = (uint64_t)dst_w * (uint64_t)dst_h;
+  uint64_t rgba_bytes = src_pixels * 4u;
+  uint64_t dst_bytes = dst_pixels * 2u;
+  uint64_t decode_peak = rgba_bytes * ((color_type == 6u) ? 2u : 3u);
+  uint64_t total_need = file_size + decode_peak + dst_bytes +
+                        IMAGE_DECODE_MEM_RESERVE;
+  uint64_t largest_need = rgba_bytes;
+  if (dst_bytes > largest_need)
+    largest_need = dst_bytes;
+  if (!image_memory_ok(total_need, largest_need)) {
+    platform_log(PLATFORM_LOG_WARN, TAG,
+                 "embedded png rejected by memory need=%llu free=%lu %ux%u",
+                 (unsigned long long)total_need,
+                 (unsigned long)platform_free_heap(), (unsigned)src_w,
+                 (unsigned)src_h);
+    return false;
+  }
+
+  image_ensure_image_cache_handlers();
+  unsigned out_w = 0, out_h = 0;
+  lv_draw_buf_t *decoded = NULL;
+  unsigned err = lodepng_decode32((unsigned char **)&decoded, &out_w, &out_h,
+                                  data, file_size);
+  if (err != 0 || !decoded) {
+    platform_log(PLATFORM_LOG_WARN, TAG,
+                 "embedded png decode failed err=%u (%s)", err,
+                 lodepng_error_text(err));
+    if (decoded)
+      lv_draw_buf_destroy(decoded);
+    return false;
+  }
+  if ((uint32_t)out_w != src_w || (uint32_t)out_h != src_h ||
+      decoded->header.w != src_w || decoded->header.h != src_h ||
+      decoded->data_size < rgba_bytes || !decoded->data) {
+    platform_log(PLATFORM_LOG_WARN, TAG, "embedded png size mismatch");
+    lv_draw_buf_destroy(decoded);
+    return false;
+  }
+
+  uint16_t *dst = (uint16_t *)platform_malloc_prefer_psram(
+      (size_t)dst_pixels * sizeof(uint16_t));
+  if (!dst) {
+    platform_log(PLATFORM_LOG_ERROR, TAG, "embedded png target alloc failed");
+    lv_draw_buf_destroy(decoded);
+    return false;
+  }
+  const uint8_t *rgba = decoded->data;
+  for (int32_t dy = 0; dy < dst_h; ++dy) {
+    int32_t sy = (int32_t)(((int64_t)dy * (int64_t)src_h) / dst_h);
+    const uint8_t *srow = rgba + (size_t)sy * (size_t)src_w * 4u;
+    uint16_t *drow = dst + (size_t)dy * (size_t)dst_w;
+    for (int32_t dx = 0; dx < dst_w; ++dx) {
+      int32_t sx = (int32_t)(((int64_t)dx * (int64_t)src_w) / dst_w);
+      const uint8_t *p = srow + (size_t)sx * 4u;
+      uint8_t a = p[3];
+      uint8_t r = p[0], g = p[1], b = p[2];
+      if (a != 255) {
+        r = (uint8_t)(((unsigned)r * (unsigned)a) / 255u);
+        g = (uint8_t)(((unsigned)g * (unsigned)a) / 255u);
+        b = (uint8_t)(((unsigned)b * (unsigned)a) / 255u);
+      }
+      drow[dx] = image_rgb565(r, g, b);
+    }
+  }
+  lv_draw_buf_destroy(decoded);
+
+  memset(doc, 0, sizeof(*doc));
+  doc->pixels = dst;
+  doc->width = dst_w;
+  doc->height = dst_h;
+  doc->source_width = (int32_t)src_w;
+  doc->source_height = (int32_t)src_h;
+  doc->kind = IMAGE_KIND_PNG;
+  doc->frame_delay_ms = 0;
+  platform_log(PLATFORM_LOG_INFO, TAG, "embedded png %ux%u -> %dx%d: %s",
+               (unsigned)src_w, (unsigned)src_h, dst_w, dst_h, "cover");
+  return true;
+}
+
 /* -------------------------------------------------------------------- GIF */
 
 static bool image_open_gif(const char *path, image_document_t *doc) {
@@ -679,6 +1193,22 @@ bool image_document_open(const char *path, image_kind_t kind, int32_t max_w,
     return image_open_png(path, max_w, max_h, doc);
   case IMAGE_KIND_GIF:
     return image_open_gif(path, doc);
+  default:
+    return false;
+  }
+}
+
+bool image_document_open_mem(const uint8_t *data, size_t size,
+                             image_kind_t kind, int32_t max_w, int32_t max_h,
+                             image_document_t *doc) {
+  if (!data || size == 0 || !doc || max_w <= 0 || max_h <= 0)
+    return false;
+  memset(doc, 0, sizeof(*doc));
+  switch (kind) {
+  case IMAGE_KIND_JPEG:
+    return image_open_jpeg_mem(data, size, max_w, max_h, doc);
+  case IMAGE_KIND_PNG:
+    return image_open_png_mem(data, size, max_w, max_h, doc);
   default:
     return false;
   }
