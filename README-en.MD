@@ -4,9 +4,9 @@
 
 ![screenshot](./docs/screenshots.png)
 
-Firmware for **ESPlay Micro** — SD card file browser, audio/text preview, and system settings. Forked from [pebri86/esplay-retro-emulation](https://github.com/pebri86/esplay-retro-emulation).
+Firmware for **ESPlay Micro** — SD card file browser, audio/text preview, and system settings.
 
-> **See [AGENTS.md](AGENTS.md) for the authoritative project scope and dev constraints** (features, removed modules, build notes, PC Simulator). This README is a quick start only; upstream docs on AppFS, WiFi file transfer, and multi-app `.app` packages are **out of date**.
+> **See [AGENTS.md](AGENTS.md) for the authoritative project scope and dev constraints** (features, build notes, PC Simulator). This README is a quick start only.
 
 ### Features
 
@@ -16,8 +16,6 @@ Firmware for **ESPlay Micro** — SD card file browser, audio/text preview, and 
 - **Settings** — brightness, volume, Music Metadata, theme, screen off, keep-on-when-charging, reboot, LCD test
 - **CJK font** (Vonwaon 12px)
 - **PC Simulator** (optional) — desktop UI development; see [docs/SIMULATOR.md](docs/SIMULATOR.md)
-
-**Not included**: AppFS multi-app, WiFi / HTTP ROM upload, standalone Music page (see [AGENTS.md](AGENTS.md)).
 
 ### Build
 
@@ -49,5 +47,25 @@ For faster UI iteration, flash app only: `idf.py app-flash monitor` (details in 
 | [docs/FONT.md](docs/FONT.md)                   | UI font generation and update guide                                       |
 | [docs/bundle/README.md](docs/bundle/README.md) | Prebuilt bundle and flashing scripts                                      |
 | [CHANGELOG.md](CHANGELOG.md)                   | Version change log                                                        |
+
+### Acknowledgements
+
+This repository is forked from [pebri86/esplay-retro-emulation](https://github.com/pebri86/esplay-retro-emulation). Thanks to the original author and community.
+
+It uses the following open-source libraries and assets:
+
+| Project | License | Purpose |
+| ------------------------------------------------ | ------------ | ------------------------------------------ |
+| [Retro-Go](https://github.com/canwdev/retro-go-esplay-micro) | GPL-2.0 | Optional emulator sub-firmware (Retro-Go multi-emulator integration) |
+| [LVGL](https://github.com/lvgl/lvgl) 9.4.0 | MIT | UI and graphics widgets (bundles lodepng, TJpgDec, AnimatedGIF) |
+| [ESP-IDF](https://github.com/espressif/esp-idf) 5.5.x | Apache-2.0 | ESP32 firmware framework (includes miniz, FreeRTOS, etc.) |
+| [esp_lcd_ili9341](https://components.espressif.com/components/espressif/esp_lcd_ili9341) 2.0.2 | Apache-2.0 | ILI9341 LCD driver |
+| [minimp3](https://github.com/lieff/minimp3) | CC0 | MP3 decoding |
+| [SDL2](https://github.com/libsdl-org/SDL) 2.30.10 | zlib | PC simulator window, input and audio |
+| [VonwaonBitmap](https://github.com/wixette/VonwaonBitmap) | CC0 | Bitmap font (12px) |
+| [Cubic 11](https://github.com/ACh-K/Cubic-11) | SIL OFL 1.1 | Bitmap font (12px) |
+| [Montserrat](https://github.com/JulietaUla/Montserrat) | SIL OFL 1.1 | LVGL fallback font and icon symbols |
+
+The font generation scripts additionally use [lv_font_conv](https://github.com/lvgl/lv_font_conv), [fonteditor-core](https://github.com/kekee000/fonteditor-core) and [opentype.js](https://github.com/opentypejs/opentype.js).
 
 [↑ Back to top](#esplay-neo-firmware)

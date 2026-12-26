@@ -164,7 +164,6 @@ ROM 通过 ESP32 的 OTA 多分区机制切换到 Retro-Go 子固件运行，ROM
 - **设置**（`ui_settings.c`）：亮度、音量、均衡器、**16** 套主题（`UI_THEME_COUNT`）、自动熄屏、重启、屏幕测试，以及存储、电池、关于信息。
 - **背光**（`ui_backlight.c`）：超时自动熄屏，任意按键唤醒并吞掉首次按键。
 - **音频硬件（ESP32）**：I2S 时钟 BCK=IO26、声道选择 WS=IO25、数据输出 DOUT=IO19，功放使能 AMP_SHDN=IO4（高电平开启功放；GPIO4 不是 I2S 数据输入）。见 `sdkconfig.defaults`。
-- **不包含**：多应用 AppFS、通过 WiFi/HTTP 传输 ROM、独立的音乐页面模块（音乐功能由 `preview_audio` 实现，主页的音乐播放器磁贴用于恢复会话）。
 
 ## 分区表
 
@@ -191,22 +190,13 @@ fmsx,         app,  ota_4,   0x710000, 0x100000,
 - `launcher/sdkconfig.defaults`——默认配置项：
   - 16MB Flash；`CONFIG_ESPTOOLPY_HEADER_FLASHSIZE_UPDATE=n`（否则 `idf.py qemu merge_bin` 会失败）
   - I2S 与功放引脚（见上）
-  - `CONFIG_ESP_WIFI_ENABLED=n`（不编译 WiFi 协议栈）
   - FATFS 使用 UTF-8 编码并开启长文件名堆分配（支持非 ASCII 长文件名）
   - LVGL：`CONFIG_LV_USE_CLIB_MALLOC=y`、`CONFIG_LV_BUILD_EXAMPLES=n`、`CONFIG_LV_BUILD_DEMOS=n`、`CONFIG_LV_USE_BMP=y`
   - `CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192`
   - `CONFIG_PARTITION_TABLE_CUSTOM=y`、`CONFIG_PARTITION_TABLE_OFFSET=0x8000`
 - `launcher/partitions.csv`——分区表定义。
-- `launcher/sdkconfig`——本地覆盖文件（已随仓库提交）。注意：当前 `sdkconfig` 中 `CONFIG_ESP_WIFI_ENABLED=y`，与 `sdkconfig.defaults` 的 `n` 不一致；如需按默认值构建，先备份或删除 `sdkconfig` 让 ESP-IDF 重新生成，或用 `menuconfig` 手动统一。未要求时不要随意改动 `sdkconfig`。
 - 组件依赖：`launcher/main/idf_component.yml`（`lvgl/lvgl ^9.4.0`）、`esplay-sdk/hal-drivers/idf_component.yml`（`espressif/esp_lcd_ili9341 ^2.0.2`）。
 - `main/CMakeLists.txt`：`REQUIRES esp_timer hal-drivers lvgl nvs_flash spi_flash`，并维护源文件列表（新增 `.c` 文件需同步加入）。
-
-## 已移除的功能——除非用户明确要求，否则不要恢复
-
-| 已移除功能 | 说明 |
-|---|---|
-| **多应用 AppFS 引导程序** | 仓库中不含 `launcher/bootloader_components/` |
-| **WiFi、HTTP 与 TLS** | 不含热点、文件服务器与网络协议栈；`sdkconfig.defaults` 设置 `CONFIG_ESP_WIFI_ENABLED=n`（当前提交的 `sdkconfig` 为例外，见上） |
 
 ## 发布流程
 
@@ -230,7 +220,7 @@ fmsx,         app,  ota_4,   0x710000, 0x100000,
 
 ## 编码约定
 
-- **改动保持最小**；不恢复已删除的模块。
+- 禁止将用户提供的实际路径写入代码、文档或注释中。
 - 使用 **LVGL 9 接口**；ESP-IDF 5.x 中需显式检查 `esp_err_t` 返回值。
 - **跨平台**：界面代码只通过 `hal_*` 与 `platform_*` 访问硬件；模拟器分支使用 `#ifdef TARGET_SIM`。
 - **SD 卡路径拼接**：使用 `strlcpy`、`strlcat` 或 `fm_build_path`，避免长路径 `snprintf` 触发 `-Wformat-truncation` 警告。
