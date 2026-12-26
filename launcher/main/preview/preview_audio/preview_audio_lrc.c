@@ -19,11 +19,19 @@ static uint16_t  s_text_off[LRC_MAX_LINES];
 static uint16_t  s_text_len[LRC_MAX_LINES];
 static char      s_raw[LRC_RAW_MAX];
 
-static int       s_last_idx;
-static uint32_t  s_last_displayed_ms;
-static int       s_last_built_idx = -1;
+/* Grouped display lines: consecutive entries sharing a timestamp (bilingual
+ * lyrics) are merged into one group; unsynchronized lyrics use one group per
+ * raw line. */
+static int       s_group_count;
+static int       s_group_start[LRC_MAX_LINES];
+static int       s_group_end[LRC_MAX_LINES];
+static uint32_t  s_group_times[LRC_MAX_LINES];
+static bool      s_unsynced;
 
-/** Buffer for the merged display text returned by get_text. */
+static int       s_last_group;
+static int       s_last_built_group = -1;
+
+/** Buffer for the merged display text returned by group_text(). */
 static char s_display_buf[512];
 
 /* ---- word-level timestamp stripping ---- */
@@ -53,21 +61,51 @@ static size_t strip_word_timestamps(char *s) {
   return (size_t)(dst - s);
 }
 
+static void build_groups(void) {
+  s_group_count = 0;
+  if (s_count <= 0)
+    return;
+
+  if (s_unsynced) {
+    for (int i = 0; i < s_count; i++) {
+      s_group_start[s_group_count] = i;
+      s_group_end[s_group_count] = i;
+      s_group_times[s_group_count] = 0;
+      s_group_count++;
+    }
+    return;
+  }
+
+  for (int i = 0; i < s_count;) {
+    int start = i;
+    uint32_t t = s_times[i];
+    while (i + 1 < s_count && s_times[i + 1] == t)
+      i++;
+    s_group_start[s_group_count] = start;
+    s_group_end[s_group_count] = i;
+    s_group_times[s_group_count] = t;
+    s_group_count++;
+    i++;
+  }
+}
+
 /* ---- public API ---- */
 
 void preview_audio_lrc_init(void) {
   s_count             = 0;
-  s_last_idx          = -1;
-  s_last_displayed_ms = UINT32_MAX;
-  s_last_built_idx    = -1;
+  s_group_count       = 0;
+  s_unsynced          = false;
+  s_last_group        = -1;
+  s_last_built_group  = -1;
   s_raw[0]            = '\0';
 }
 
 void preview_audio_lrc_parse(const char *lyrics) {
   s_count             = 0;
-  s_last_idx          = -1;
-  s_last_displayed_ms = UINT32_MAX;
-  s_last_built_idx    = -1;
+  s_group_count       = 0;
+  s_unsynced          = false;
+  s_last_group        = -1;
+  s_last_built_group  = -1;
 
   if (!lyrics || lyrics[0] == '\0')
     return;
@@ -95,8 +133,7 @@ void preview_audio_lrc_parse(const char *lyrics) {
   }
 
   /* strip word-level <mm:ss.xx> timestamps before parsing */
-  size_t stripped_len = strip_word_timestamps(s_raw);
-  (void)stripped_len;
+  strip_word_timestamps(s_raw);
 
   /* parse [mm:ss.xx] timestamps */
   char *p = s_raw;
@@ -161,106 +198,92 @@ void preview_audio_lrc_parse(const char *lyrics) {
   if (s_count >= LRC_MAX_LINES)
     LRC_LOGW("hit line limit %d, some lines dropped", LRC_MAX_LINES);
 
-  /* fallback: no timestamps found → show entire text from start */
+  /* fallback: no timestamps found -> one group per plain text line */
   if (s_count == 0) {
-    LRC_LOGW("no timestamps found, showing raw text as fallback");
-    char *text = s_raw;
-    while (*text == '\r' || *text == '\n' || *text == ' ')
-      text++;
-    if (*text) {
-      s_times[0]    = 0;
-      s_text_off[0] = (uint16_t)(text - s_raw);
-      size_t tlen   = strlen(text);
-      while (tlen > 0 && (text[tlen - 1] == '\r' || text[tlen - 1] == '\n' ||
-                          text[tlen - 1] == ' '))
-        tlen--;
-      s_text_len[0] = (uint16_t)tlen;
-      s_count       = 1;
+    LRC_LOGW("no timestamps found, showing plain text lines");
+    s_unsynced = true;
+    char *q = s_raw;
+    while (*q && s_count < LRC_MAX_LINES) {
+      while (*q == '\r' || *q == '\n')
+        q++;
+      if (*q == '\0')
+        break;
+      char *start = q;
+      while (*q && *q != '\r' && *q != '\n')
+        q++;
+      char *end = q;
+      while (end > start && (end[-1] == ' ' || end[-1] == '\t'))
+        end--;
+      if (end > start) {
+        s_times[s_count]    = 0;
+        s_text_off[s_count] = (uint16_t)(start - s_raw);
+        s_text_len[s_count] = (uint16_t)(end - start);
+        s_count++;
+      }
     }
   }
+
+  build_groups();
 }
 
 bool preview_audio_lrc_has_data(void) {
-  return s_count > 0;
+  return s_group_count > 0;
 }
 
-/* ---- internal: find index for a position ---- */
+int preview_audio_lrc_group_count(void) {
+  return s_group_count;
+}
 
-static int find_index(uint32_t pos_ms) {
-  if (s_count == 0)
+int preview_audio_lrc_current_group(uint32_t pos_ms) {
+  if (s_group_count <= 0 || s_unsynced)
     return -1;
 
-  int idx = s_last_idx;
-  if (idx < 0 || idx >= s_count)
+  int idx = s_last_group;
+  if (idx < 0 || idx >= s_group_count)
     idx = 0;
 
-  while (idx > 0 && s_times[idx] > pos_ms)
+  while (idx > 0 && s_group_times[idx] > pos_ms)
     idx--;
-  while (idx + 1 < s_count && s_times[idx + 1] <= pos_ms)
+  while (idx + 1 < s_group_count && s_group_times[idx + 1] <= pos_ms)
     idx++;
 
-  return (s_times[idx] <= pos_ms) ? idx : -1;
+  if (s_group_times[idx] > pos_ms)
+    return -1;
+  s_last_group = idx;
+  return idx;
 }
 
-/* ---- build merged display text ---- */
-
-static const char *build_text(int idx) {
-  if (idx == s_last_built_idx)
+const char *preview_audio_lrc_group_text(int group) {
+  if (group < 0 || group >= s_group_count) {
+    s_display_buf[0] = '\0';
     return s_display_buf;
-  /* merge consecutive lines sharing the same timestamp (bilingual).
-   * find_index returns the LAST index with this timestamp,
-   * so scan backward to find the first. */
-  int start = idx;
-  while (start > 0 && s_times[start - 1] == s_times[idx])
-    start--;
-  int end = idx;
-  while (end + 1 < s_count && s_times[end + 1] == s_times[idx])
-    end++;
+  }
+  if (group == s_last_built_group)
+    return s_display_buf;
 
-  int off = 0;
-  for (int i = start; i <= end && off < (int)sizeof(s_display_buf) - 1; i++) {
-    if (i > start)
-      s_display_buf[off++] = '\n';
+  int start = s_group_start[group];
+  int end = s_group_end[group];
+  size_t off = 0;
+  for (int i = start; i <= end && off < sizeof(s_display_buf) - 1; i++) {
+    if (i > start) {
+      const char *sep = " / ";
+      size_t sl = strlen(sep);
+      if (off + sl > sizeof(s_display_buf) - 1)
+        break;
+      memcpy(s_display_buf + off, sep, sl);
+      off += sl;
+    }
     uint16_t len = s_text_len[i];
-    if (off + len > (int)sizeof(s_display_buf) - 1)
+    if (off + len > sizeof(s_display_buf) - 1)
       len = (uint16_t)(sizeof(s_display_buf) - 1 - off);
     memcpy(s_display_buf + off, s_raw + s_text_off[i], len);
     off += len;
   }
   s_display_buf[off] = '\0';
-  s_last_built_idx = idx;
+  s_last_built_group = group;
   return s_display_buf;
 }
 
-/* ---- public: get display text ---- */
-
-const char *preview_audio_lrc_get_text(uint32_t pos_ms, bool force) {
-  if (s_count == 0)
-    return force ? "" : NULL;
-
-  int idx = find_index(pos_ms);
-
-  if (idx < 0) {
-    /* before the first timestamp */
-    if (force || s_last_displayed_ms != UINT32_MAX) {
-      s_last_idx          = -1;
-      s_last_displayed_ms = UINT32_MAX;
-      return "";
-    }
-    return NULL;
-  }
-
-  s_last_idx = idx;
-
-  if (force || s_times[idx] != s_last_displayed_ms) {
-    s_last_displayed_ms = s_times[idx];
-    return build_text(idx);
-  }
-
-  return NULL; /* same line as last tick — no update needed */
-}
-
 void preview_audio_lrc_seek_reset(void) {
-  s_last_idx          = -1;
-  s_last_displayed_ms = UINT32_MAX;
+  s_last_group = -1;
 }

@@ -5,6 +5,7 @@
 #include "esp_log.h"
 #include "esp_vfs_fat.h"
 #include "sdmmc_cmd.h"
+#include "power.h"
 #include <ctype.h>
 #include <dirent.h>
 #include <stdlib.h>
@@ -22,6 +23,17 @@ static int sdcard_name_compare(const void *a, const void *b) {
   return strcasecmp(*(const char *const *)a, *(const char *const *)b);
 }
 
+static esp_err_t (*s_orig_do_transaction)(int slot, sdmmc_command_t *cmdinfo);
+
+static esp_err_t sdcard_do_transaction(int slot, sdmmc_command_t *cmdinfo) {
+  system_activity_notify();
+  esp_err_t ret = s_orig_do_transaction
+                      ? s_orig_do_transaction(slot, cmdinfo)
+                      : ESP_ERR_INVALID_STATE;
+  system_activity_notify();
+  return ret;
+}
+
 // SD Card Logic
 esp_err_t sdcard_open(const char *base_path) {
   if (isOpen)
@@ -29,6 +41,10 @@ esp_err_t sdcard_open(const char *base_path) {
 
   sdmmc_host_t host = SDMMC_HOST_DEFAULT();
   host.flags = SDMMC_HOST_FLAG_1BIT;
+  if (!s_orig_do_transaction)
+    s_orig_do_transaction = host.do_transaction;
+  if (s_orig_do_transaction)
+    host.do_transaction = sdcard_do_transaction;
 
   sdmmc_slot_config_t slot_config = SDMMC_SLOT_CONFIG_DEFAULT();
   slot_config.width = 1;

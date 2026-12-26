@@ -5,6 +5,7 @@
 #include "esp_log.h"
 #include "esp_sleep.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "gamepad.h"
@@ -24,6 +25,22 @@ static volatile bool battery_monitor_enabled = true;
 static battery_state s_cached_battery;
 static TickType_t s_cached_tick;
 static volatile bool s_cached_valid = false;
+
+/* Activity/BUSY indication (e.g. SD card transactions). */
+static volatile bool s_activity_seen = false;
+static volatile uint32_t s_activity_last_ms = 0;
+#define ACTIVITY_HOLD_MS 250u
+#define ACTIVITY_BLINK_HALF_MS 125u
+#define LOW_BATT_BLINK_HALF_MS 500u
+
+static uint32_t power_now_ms(void) {
+  return (uint32_t)(esp_timer_get_time() / 1000);
+}
+
+void system_activity_notify(void) {
+  s_activity_last_ms = power_now_ms();
+  s_activity_seen = true;
+}
 
 // ADC Handles for 5.5.1
 static adc_oneshot_unit_handle_t adc1_handle;
@@ -78,38 +95,74 @@ charging_state getChargeStatus() {
 }
 
 static void battery_monitor_task(void *pvParameters) {
-  bool led_state = false;
-  int fullCtr = 0;
-  bool fixFull = false;
+  (void)pvParameters;
+  bool low_batt = false;
+  bool have_chrg = false;
+  charging_state chrg = NO_CHRG;
+  charging_state chrg_candidate = NO_CHRG;
+  int chrg_same = 0;
+  uint32_t last_batt_read = power_now_ms() - 1000u;
 
   while (true) {
-    if (battery_monitor_enabled) {
+    uint32_t now = power_now_ms();
+    if (battery_monitor_enabled && (uint32_t)(now - last_batt_read) >= 1000u) {
+      last_batt_read = now;
       battery_state battery;
       battery_level_read(&battery);
 
-      // Low battery warning: Blink LED
-      if (battery.percentage < 2) {
-        led_state = !led_state;
-        system_led_set(led_state);
-      } else {
-        charging_state chrg = getChargeStatus();
-
-        if (chrg == FULL_CHARGED || fixFull) {
-          fullCtr++;
-          system_led_set(0);
-          if (fullCtr >= 32)
-            fixFull = true;
-        } else if (chrg == CHARGING) {
-          fullCtr = 0;
-          fixFull = false;
-          system_led_set(1); // Solid LED while charging
-        } else               // NO_CHRG
-        {
-          system_led_set(0);
+      charging_state raw = getChargeStatus();
+      if (!have_chrg) {
+        chrg = raw;
+        chrg_candidate = raw;
+        chrg_same = 0;
+        have_chrg = true;
+      } else if (raw == chrg) {
+        chrg_candidate = raw;
+        chrg_same = 0;
+      } else if (raw == chrg_candidate) {
+        if (++chrg_same >= 2) {
+          chrg = raw;
+          chrg_same = 0;
         }
+      } else {
+        chrg_candidate = raw;
+        chrg_same = 1;
+      }
+
+      /* Low-battery warning with hysteresis; charging/full is shown instead
+       * while plugged in. */
+      if (chrg == NO_CHRG) {
+        if (!low_batt) {
+          if (battery.percentage <= 2)
+            low_batt = true;
+        } else if (battery.percentage >= 5) {
+          low_batt = false;
+        }
+      } else {
+        low_batt = false;
       }
     }
-    vTaskDelay(pdMS_TO_TICKS(1000));
+
+    bool busy = false;
+    if (s_activity_seen) {
+      uint32_t last = s_activity_last_ms;
+      busy = (uint32_t)(now - last) <= ACTIVITY_HOLD_MS;
+    }
+
+    bool led;
+    if (busy) {
+      /* Regular 4 Hz blink while disk/system activity is recent. */
+      led = ((now / ACTIVITY_BLINK_HALF_MS) & 1u) != 0;
+    } else if (have_chrg && chrg == CHARGING) {
+      led = true;
+    } else if (low_batt) {
+      /* Regular 1 Hz low-battery blink. */
+      led = ((now / LOW_BATT_BLINK_HALF_MS) & 1u) != 0;
+    } else {
+      led = false;
+    }
+    system_led_set(led ? 1 : 0);
+    vTaskDelay(pdMS_TO_TICKS(50));
   }
 }
 

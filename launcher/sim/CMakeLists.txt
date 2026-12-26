@@ -64,6 +64,8 @@ add_executable(launcher_sim
   ../main/preview/preview_audio/preview_audio_tags.c
   ../main/preview/preview_audio/preview_audio_ui.c
   ../main/preview/preview_bmp.c
+  ../main/preview/preview_image_decode.c
+  ../main/preview/preview_jpeg_progressive.c
 )
 
 target_compile_definitions(launcher_sim PRIVATE TARGET_SIM)

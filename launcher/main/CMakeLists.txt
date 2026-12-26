@@ -21,6 +21,8 @@ idf_component_register(
         "preview/preview_audio/preview_audio_tags.c"
         "preview/preview_audio/preview_audio_ui.c"
         "preview/preview_bmp.c"
+        "preview/preview_image_decode.c"
+        "preview/preview_jpeg_progressive.c"
         "../port/esp32/hal_audio_esp.c"
         "../port/esp32/hal_display_esp.c"
         "../port/esp32/hal_input_esp.c"

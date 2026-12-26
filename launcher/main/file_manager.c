@@ -102,7 +102,7 @@ static const char *fm_entry_symbol(fm_entry_t *e);
 static void fm_virtual_sync_rows(void);
 static void fm_update_status_label(void);
 static bool fm_build_path(char *out, size_t out_sz, const char *name);
-static bool fm_is_bmp_filename(const char *name);
+static bool fm_is_image_filename(const char *name);
 typedef bool (*fm_preview_filter_fn)(const char *name);
 static fm_preview_filter_fn fm_preview_filter_for_name(const char *name);
 static char *fm_take_preview_shared_list(fm_preview_filter_fn filter,
@@ -343,9 +343,12 @@ bool fm_is_playable_audio_filename(const char *name) {
   return fm_is_wav_filename(name) || fm_is_mp3_filename(name);
 }
 
-static bool fm_is_bmp_filename(const char *name) {
+static bool fm_is_image_filename(const char *name) {
   const char *dot = strrchr(name, '.');
-  return dot != NULL && strcasecmp(dot, ".bmp") == 0;
+  return dot != NULL &&
+         (strcasecmp(dot, ".bmp") == 0 || strcasecmp(dot, ".jpg") == 0 ||
+          strcasecmp(dot, ".jpeg") == 0 || strcasecmp(dot, ".png") == 0 ||
+          strcasecmp(dot, ".gif") == 0);
 }
 
 static fm_preview_filter_fn fm_preview_filter_for_name(const char *name) {
@@ -353,8 +356,8 @@ static fm_preview_filter_fn fm_preview_filter_for_name(const char *name) {
     return NULL;
   if (fm_is_playable_audio_filename(name))
     return fm_is_playable_audio_filename;
-  if (fm_is_bmp_filename(name))
-    return fm_is_bmp_filename;
+  if (fm_is_image_filename(name))
+    return fm_is_image_filename;
   return NULL;
 }
 

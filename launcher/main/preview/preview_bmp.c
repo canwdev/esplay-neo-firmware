@@ -1,4 +1,5 @@
 #include "preview_bmp.h"
+#include "preview_image_decode.h"
 
 #include "file_manager.h"
 #include "hal_display.h"
@@ -59,6 +60,11 @@ typedef struct {
   char path[FM_PATH_MAX];
   char cwd[FM_PATH_MAX];
   bmp_meta_t meta;
+  image_kind_t kind;
+  image_document_t image;
+  bool decoded_pixels;
+  bool native_rgb565;
+  uint32_t gif_next_ms;
   FILE *file;
   uint8_t *row_buf;
   int32_t row_cache_base;
@@ -369,6 +375,9 @@ static void bmp_release_doc(void) {
   }
   platform_free(s_state.row_buf);
   s_state.row_buf = NULL;
+  image_document_release(&s_state.image);
+  s_state.decoded_pixels = false;
+  s_state.native_rgb565 = false;
 }
 
 static void bmp_release_shared_list(void) {
@@ -396,6 +405,16 @@ static void bmp_release_canvas(void) {
 }
 
 static const uint8_t *bmp_get_row(int32_t src_y) {
+  if (s_state.decoded_pixels) {
+    if (!s_state.image.pixels || src_y < 0 ||
+        src_y >= s_state.meta.height) {
+      platform_log(PLATFORM_LOG_ERROR, TAG, "decoded row out of range y=%d h=%d",
+                   (int)src_y, (int)s_state.meta.height);
+      return NULL;
+    }
+    return (const uint8_t *)(s_state.image.pixels +
+                             (size_t)src_y * (size_t)s_state.meta.width);
+  }
   if (!s_state.file || !s_state.row_buf) {
     platform_log(PLATFORM_LOG_ERROR, TAG, "row precheck failed");
     return NULL;
@@ -570,6 +589,16 @@ static bool bmp_ensure_canvas(uint32_t scale) {
 static bool bmp_render_row_1to1(uint16_t *dst, const uint8_t *row,
                                 int32_t src_start_x, int32_t canvas_w,
                                 int32_t img_w, uint16_t bpp) {
+  if (s_state.native_rgb565) {
+    const uint16_t *row16 = (const uint16_t *)row;
+    for (int32_t x = 0; x < canvas_w; ++x) {
+      int32_t sx = src_start_x + x;
+      if (sx < 0) sx = 0;
+      else if (sx >= img_w) sx = img_w - 1;
+      dst[x] = row16[sx];
+    }
+    return true;
+  }
   uint8_t px_bytes = s_state.pixel_bytes;
   if (bpp == 16) {
     for (int32_t x = 0; x < canvas_w; ++x) {
@@ -593,6 +622,17 @@ static bool bmp_render_row_scaled(uint16_t *dst, const uint8_t *row,
                                   uint32_t acc_x, uint32_t step_x,
                                   int32_t canvas_w, int32_t max_src_x,
                                   uint16_t bpp) {
+  if (s_state.native_rgb565) {
+    const uint16_t *row16 = (const uint16_t *)row;
+    for (int32_t x = 0; x < canvas_w; ++x) {
+      int32_t sx = (int32_t)(acc_x >> BMP_SCALE_FP);
+      acc_x += step_x;
+      if (sx < 0) sx = 0;
+      else if (sx > max_src_x) sx = max_src_x;
+      dst[x] = row16[sx];
+    }
+    return true;
+  }
   uint8_t px_bytes = s_state.pixel_bytes;
   if (bpp == 16) {
     for (int32_t x = 0; x < canvas_w; ++x) {
@@ -610,6 +650,73 @@ static bool bmp_render_row_scaled(uint16_t *dst, const uint8_t *row,
       else if (sx > max_src_x) sx = max_src_x;
       dst[x] = bmp_decode_24(row + (size_t)sx * px_bytes);
     }
+  }
+  return true;
+}
+
+/* Fit view for decoded RGB565 images: box-filter downscale into the canvas.
+ * Decoded images are capped at 640x480 so the fit downscale factor is at most
+ * about 2x; averaging the covered source pixels removes nearest-neighbour
+ * jaggies while 1:1 zoom still uses the raw pixels. */
+static bool bmp_render_decoded_fit_area(lv_coord_t draw_w, lv_coord_t draw_h,
+                                        int ntiles, lv_coord_t tile_h) {
+  const uint16_t *src = s_state.image.pixels;
+  int32_t sw = s_state.meta.width;
+  int32_t sh = s_state.meta.height;
+  if (!src || sw <= 0 || sh <= 0 || draw_w <= 0 || draw_h <= 0)
+    return false;
+
+  for (int t = 0; t < ntiles; ++t) {
+    lv_draw_buf_t *draw_buf = s_state.canvas_draw_bufs[t];
+    if (!draw_buf)
+      continue;
+    lv_coord_t th = draw_buf->header.h;
+    for (int32_t y = 0; y < th; ++y) {
+      int32_t gy = t * tile_h + y;
+      int32_t sy0 = (int32_t)(((int64_t)gy * sh) / draw_h);
+      int32_t sy1 = (int32_t)(((int64_t)(gy + 1) * sh) / draw_h);
+      if (sy0 < 0)
+        sy0 = 0;
+      if (sy1 <= sy0)
+        sy1 = sy0 + 1;
+      if (sy1 > sh)
+        sy1 = sh;
+      if (sy0 >= sh)
+        sy0 = sh - 1;
+      uint16_t *drow = (uint16_t *)((uint8_t *)draw_buf->data +
+                                    (size_t)y * draw_buf->header.stride);
+      for (int32_t x = 0; x < s_state.canvas_w; ++x) {
+        int32_t sx0 = (int32_t)(((int64_t)x * sw) / draw_w);
+        int32_t sx1 = (int32_t)(((int64_t)(x + 1) * sw) / draw_w);
+        if (sx0 < 0)
+          sx0 = 0;
+        if (sx1 <= sx0)
+          sx1 = sx0 + 1;
+        if (sx1 > sw)
+          sx1 = sw;
+        if (sx0 >= sw)
+          sx0 = sw - 1;
+        uint32_t rs = 0, gs = 0, bs = 0;
+        uint32_t cnt = 0;
+        for (int32_t sy = sy0; sy < sy1; ++sy) {
+          const uint16_t *srow = src + (size_t)sy * (size_t)sw;
+          for (int32_t sx = sx0; sx < sx1; ++sx) {
+            uint16_t c = srow[sx];
+            rs += (c >> 11) & 0x1F;
+            gs += (c >> 5) & 0x3F;
+            bs += c & 0x1F;
+            cnt++;
+          }
+        }
+        if (cnt == 0)
+          cnt = 1;
+        drow[x] = (uint16_t)(((rs / cnt) << 11) | ((gs / cnt) << 5) |
+                             (bs / cnt));
+      }
+    }
+    lv_draw_buf_flush_cache(draw_buf, NULL);
+    if (s_canvases[t])
+      lv_obj_invalidate(s_canvases[t]);
   }
   return true;
 }
@@ -635,6 +742,12 @@ static bool bmp_render_canvas(void) {
   lv_coord_t tile_h = (s_state.canvas_h + ntiles - 1) / ntiles;
   bool is_1to1 = (s_state.canvas_scale == LV_SCALE_NONE);
   uint16_t bpp = s_state.meta.bpp;
+
+  if (!is_1to1 && s_state.native_rgb565 &&
+      draw_w <= s_state.viewport_w && draw_h <= s_state.viewport_h &&
+      (s_state.meta.width > draw_w || s_state.meta.height > draw_h)) {
+    return bmp_render_decoded_fit_area(draw_w, draw_h, ntiles, tile_h);
+  }
 
   if (is_1to1) {
     int32_t src_start_x = view_off_x;
@@ -825,11 +938,68 @@ static void bmp_update_status_label(void) {
 }
 
 static bool preview_bmp_can_open(const char *path) {
-  const char *dot = strrchr(path, '.');
-  return dot && strcasecmp(dot, ".bmp") == 0;
+  return image_kind_for_path(path) != IMAGE_KIND_NONE;
 }
 
 static bool bmp_open_document(const char *path) {
+  image_kind_t kind = image_kind_for_path(path);
+  if (kind == IMAGE_KIND_NONE)
+    return false;
+
+  if (kind != IMAGE_KIND_BMP) {
+    image_document_t doc;
+    if (!image_document_open(path, kind, IMAGE_DECODE_MAX_WIDTH,
+                             IMAGE_DECODE_MAX_HEIGHT, &doc))
+      return false;
+
+    bmp_meta_t meta;
+    memset(&meta, 0, sizeof(meta));
+    meta.width = doc.width;
+    meta.height = doc.height;
+    meta.bpp = 16;
+    uint32_t fit_scale = bmp_scale_fit_budget_with_reserve(
+        bmp_fit_scale(&meta, s_state.viewport_w, s_state.viewport_h),
+        BMP_FIT_CANVAS_RESERVE_BYTES);
+    if (fit_scale == 0) {
+      platform_log(PLATFORM_LOG_ERROR, TAG,
+                   "no image scale fits memory w=%d h=%d largest=%lu free=%lu",
+                   meta.width, meta.height,
+                   (unsigned long)platform_largest_free_block(),
+                   (unsigned long)platform_free_heap());
+      image_document_release(&doc);
+      return false;
+    }
+
+    bmp_release_canvas();
+    bmp_release_doc();
+
+    s_state.file = NULL;
+    s_state.row_buf = NULL;
+    s_state.image = doc;
+    s_state.kind = kind;
+    s_state.decoded_pixels = true;
+    s_state.native_rgb565 = true;
+    s_state.meta = meta;
+    s_state.pixel_bytes = 2;
+    s_state.canvas_tiles = bmp_tile_count_for_height(LV_MIN(
+        bmp_scaled_dim(meta.height, fit_scale), s_state.viewport_h));
+    s_state.fit_scale = fit_scale;
+    s_state.row_cache_rows = 0;
+    s_state.row_cache_base = 0;
+    s_state.row_cache_count = 0;
+    s_state.gif_next_ms = (uint32_t)lv_tick_get() +
+        (uint32_t)(doc.frame_delay_ms > 0 ? doc.frame_delay_ms : 100);
+    strncpy(s_state.path, path, sizeof(s_state.path) - 1);
+    s_state.path[sizeof(s_state.path) - 1] = '\0';
+
+    platform_log(PLATFORM_LOG_INFO, TAG, "Opening image preview: %s", path);
+    platform_log(PLATFORM_LOG_INFO, TAG,
+                 "image meta %dx%d src=%dx%d scale_fit=%u kind=%d",
+                 meta.width, meta.height, doc.source_width, doc.source_height,
+                 (unsigned)s_state.fit_scale, (int)kind);
+    return true;
+  }
+
   FILE *file;
   bmp_meta_t meta;
   uint8_t *row_buf;
@@ -877,6 +1047,7 @@ static bool bmp_open_document(const char *path) {
 
   s_state.file = file;
   s_state.row_buf = row_buf;
+  s_state.kind = IMAGE_KIND_BMP;
   s_state.meta = meta;
   s_state.pixel_bytes = (uint8_t)(meta.bpp / 8);
   s_state.canvas_tiles = bmp_tile_count_for_height(LV_MIN(
@@ -1139,6 +1310,27 @@ static bool preview_bmp_on_key(const input_gamepad_state *gp, const bool edge[])
 }
 
 static void preview_bmp_on_timer(void) {
+  if (!s_active || s_state.kind != IMAGE_KIND_GIF ||
+      !s_state.decoded_pixels)
+    return;
+  if (!s_state.image.gif || !s_state.canvas_draw_bufs[0])
+    return;
+
+  uint32_t now = lv_tick_get();
+  if ((int32_t)(now - s_state.gif_next_ms) < 0)
+    return;
+
+  int32_t delay_ms = 100;
+  if (!image_document_next_gif_frame(&s_state.image, &delay_ms)) {
+    platform_log(PLATFORM_LOG_WARN, TAG, "gif frame decode failed: %s",
+                 s_state.path);
+    s_state.gif_next_ms = now + 1000;
+    return;
+  }
+  if (delay_ms < 20)
+    delay_ms = 20;
+  s_state.gif_next_ms = now + (uint32_t)delay_ms;
+  bmp_render_canvas();
 }
 
 const preview_app_t preview_bmp_app = {

@@ -142,12 +142,17 @@ static void preview_audio_update_ui(bool force) {
     return;
   if (!ui_backlight_is_on())
     return;
+
+  /* Lyrics need tight timing; update them on every poll tick (20 ms) instead
+   * of waiting for the 250 ms throttle used by progress/time/tech widgets. */
+  uint32_t pos = audio_get_position_ms();
+  audio_ui_update_lyrics(&s_ui, preview_audio_lrc_current_group(pos), force);
+
   uint32_t now = lv_tick_get();
   if (!force && (uint32_t)(now - s_ui.last_ui_ms) < 250)
     return;
   s_ui.last_ui_ms = now;
 
-  uint32_t pos = audio_get_position_ms();
   uint32_t dur = audio_get_duration_ms();
   if (dur == 0)
     dur = 1;
@@ -176,7 +181,6 @@ static void preview_audio_update_ui(bool force) {
     .track_index = s_pl.current_index,
     .track_count = s_pl.count,
     .tech_text   = s_tech_buf,
-    .lrc_text    = preview_audio_lrc_get_text(pos, force),
   };
 
   audio_ui_update(&s_ui, force, &snap);
@@ -310,8 +314,6 @@ static void preview_audio_start_track(const char *path) {
     lv_label_set_text(s_ui.tag_artist_label, s_tag_cache.artist);
 
   /* parse built-in LRC lyrics */
-  if (s_ui.lyric_label && lv_obj_is_valid(s_ui.lyric_label))
-    lv_label_set_text(s_ui.lyric_label, "");
   preview_audio_lrc_parse(has_tags && tags && tags->lyrics[0] ? tags->lyrics
                                                               : NULL);
   if (tags)

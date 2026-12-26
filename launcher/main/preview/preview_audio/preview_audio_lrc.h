@@ -20,25 +20,19 @@ void preview_audio_lrc_init(void);
 /** Parse LRC lyrics text; pass NULL or "" to clear. */
 void preview_audio_lrc_parse(const char *lyrics);
 
-/** True when at least one timestamped line has been parsed. */
+/** True when at least one lyric line/group was parsed. */
 bool preview_audio_lrc_has_data(void);
 
-/**
- * Get the lyric text that should be displayed at @a pos_ms.
- *
- * When @a force is true the return value is never NULL (an empty string
- * is returned before the first line).  When @a force is false the call
- * is treated as a periodic tick: repeated calls for the same line are
- * de-duplicated and return NULL.
- *
- * The returned pointer is valid until the next call into this module.
- */
-const char *preview_audio_lrc_get_text(uint32_t pos_ms, bool force);
+/** Number of display groups (same-timestamp lines are merged into one group). */
+int preview_audio_lrc_group_count(void);
 
-/**
- * Signal that a seek happened so the next @c get_text call (even with
- * @a force == false) will always deliver the current lyric.
- */
+/** Current group for @a pos_ms, or -1 before the first timestamp / unsynced. */
+int preview_audio_lrc_current_group(uint32_t pos_ms);
+
+/** Merged text for @a group. Returned pointer is valid until the next call. */
+const char *preview_audio_lrc_group_text(int group);
+
+/** Signal that a seek happened so the next lookup rescans from the start. */
 void preview_audio_lrc_seek_reset(void);
 
 #ifdef __cplusplus

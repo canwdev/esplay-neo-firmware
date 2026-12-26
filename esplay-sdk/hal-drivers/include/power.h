@@ -24,3 +24,4 @@ void battery_level_force_voltage(float volts);
 void battery_monitor_enabled_set(int value);
 charging_state getChargeStatus();
 void system_led_set(int state);
+void system_activity_notify(void);

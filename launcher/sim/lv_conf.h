@@ -25,6 +25,8 @@
 #define LV_LOG_LEVEL LV_LOG_LEVEL_WARN
 
 #define LV_USE_BMP 1
+#define LV_USE_TJPGD 1
+#define LV_USE_GIF 1
 
 #define LV_USE_SDL 0
 

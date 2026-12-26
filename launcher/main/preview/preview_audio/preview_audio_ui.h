@@ -11,6 +11,11 @@
 extern "C" {
 #endif
 
+#define AUDIO_UI_LYRIC_ROWS 5
+#define AUDIO_UI_LYRIC_ROW_H 17
+#define AUDIO_UI_LYRIC_VIEW_H (AUDIO_UI_LYRIC_ROWS * AUDIO_UI_LYRIC_ROW_H)
+#define AUDIO_UI_LYRIC_POOL 4
+
 /* ------------------------------------------------------------------ state */
 
 typedef struct {
@@ -26,7 +31,8 @@ typedef struct {
   lv_obj_t *vol_pct_label;
   lv_obj_t *eq_label;
   lv_obj_t *mode_label;
-  lv_obj_t *lyric_label;
+  lv_obj_t *lyric_viewport;
+  lv_obj_t *lyric_rows[AUDIO_UI_LYRIC_POOL];
 
   /* dedup caches */
   uint32_t last_ui_ms;
@@ -39,7 +45,17 @@ typedef struct {
   int      last_track_index;
   int      last_track_count;
   char     last_tech_text[128];
-  char     last_lrc_text[512];
+
+  /* multi-line lyric window state */
+  int      lyric_group;
+  int      lyric_count;
+  int      lyric_row_group[AUDIO_UI_LYRIC_POOL];
+  int32_t  lyric_anim_y0[AUDIO_UI_LYRIC_POOL];
+  int32_t  lyric_anim_y1[AUDIO_UI_LYRIC_POOL];
+  int32_t  lyric_anim_h0[AUDIO_UI_LYRIC_POOL];
+  int32_t  lyric_anim_h1[AUDIO_UI_LYRIC_POOL];
+  uint32_t lyric_anim_mask;
+  bool     lyric_anim_running;
 } audio_ui_t;
 
 /* Snapshot of playback state passed to audio_ui_update. */
@@ -53,7 +69,6 @@ typedef struct {
   int         track_index;  /* 0-based */
   int         track_count;
   const char *tech_text;    /* formatted by tags module, NULL to skip */
-  const char *lrc_text;     /* from LRC module, NULL to skip */
 } audio_ui_snap_t;
 
 /* ------------------------------------------------------------------ API */
@@ -78,6 +93,9 @@ void audio_ui_reset_track(audio_ui_t *ui);
 
 /** Update only the volume label if it changed. */
 void audio_ui_set_volume(audio_ui_t *ui, uint8_t volume);
+
+/** Update the scrolling multi-line lyric window for @a current_group. */
+void audio_ui_update_lyrics(audio_ui_t *ui, int current_group, bool force);
 
 /** Detach chrome and null-out all widget pointers. */
 void audio_ui_close(audio_ui_t *ui);
