@@ -1,7 +1,10 @@
 #include "hal_display.h"
+#include "hal_display_sim.h"
 
 #include <SDL.h>
 #include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 static SDL_Window *s_window;
@@ -78,4 +81,71 @@ void hal_display_set_brightness(uint8_t pct) {
   if (pct > 100)
     pct = 100;
   s_brightness = pct;
+}
+
+bool sim_save_bmp_rgb565(const char *path, const uint16_t *fb, int w, int h) {
+  if (!path || !fb || w <= 0 || h <= 0)
+    return false;
+  FILE *f = fopen(path, "wb");
+  if (!f)
+    return false;
+
+  const int row_bytes = w * 3;
+  const int row_pad = (4 - (row_bytes & 3)) & 3;
+  const uint32_t pixel_bytes = (uint32_t)(row_bytes + row_pad) * (uint32_t)h;
+  uint8_t hdr[54] = {0};
+  hdr[0] = 'B';
+  hdr[1] = 'M';
+  hdr[2] = (uint8_t)(54 + pixel_bytes);
+  hdr[3] = (uint8_t)((54 + pixel_bytes) >> 8);
+  hdr[4] = (uint8_t)((54 + pixel_bytes) >> 16);
+  hdr[5] = (uint8_t)((54 + pixel_bytes) >> 24);
+  hdr[10] = 54;
+  hdr[14] = 40;
+  hdr[18] = (uint8_t)w;
+  hdr[19] = (uint8_t)(w >> 8);
+  hdr[20] = (uint8_t)(w >> 16);
+  hdr[21] = (uint8_t)(w >> 24);
+  hdr[22] = (uint8_t)h;
+  hdr[23] = (uint8_t)(h >> 8);
+  hdr[24] = (uint8_t)(h >> 16);
+  hdr[25] = (uint8_t)(h >> 24);
+  hdr[26] = 1;
+  hdr[28] = 24;
+  hdr[34] = (uint8_t)pixel_bytes;
+  hdr[35] = (uint8_t)(pixel_bytes >> 8);
+  hdr[36] = (uint8_t)(pixel_bytes >> 16);
+  hdr[37] = (uint8_t)(pixel_bytes >> 24);
+  if (fwrite(hdr, 1, sizeof(hdr), f) != sizeof(hdr)) {
+    fclose(f);
+    return false;
+  }
+
+  uint8_t *row = (uint8_t *)malloc((size_t)row_bytes + (size_t)row_pad);
+  if (!row) {
+    fclose(f);
+    return false;
+  }
+  for (int y = h - 1; y >= 0; --y) {
+    const uint16_t *src = fb + (size_t)y * (size_t)w;
+    for (int x = 0; x < w; ++x) {
+      uint16_t v = src[x];
+      uint8_t r = (uint8_t)(((v >> 11) & 0x1F) * 255 / 31);
+      uint8_t g = (uint8_t)(((v >> 5) & 0x3F) * 255 / 63);
+      uint8_t b = (uint8_t)((v & 0x1F) * 255 / 31);
+      row[x * 3 + 0] = b;
+      row[x * 3 + 1] = g;
+      row[x * 3 + 2] = r;
+    }
+    memset(row + row_bytes, 0, (size_t)row_pad);
+    if (fwrite(row, 1, (size_t)(row_bytes + row_pad), f) !=
+        (size_t)(row_bytes + row_pad)) {
+      free(row);
+      fclose(f);
+      return false;
+    }
+  }
+  free(row);
+  fclose(f);
+  return true;
 }

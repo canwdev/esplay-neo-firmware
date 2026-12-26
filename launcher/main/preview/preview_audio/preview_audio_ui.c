@@ -417,8 +417,8 @@ static int audio_lyric_measure_h(audio_ui_t *ui, const char *text) {
   int lines = (sz.y + line_h - 1) / line_h;
   if (lines < 1)
     lines = 1;
-  if (lines > 3)
-    lines = 3;
+  if (lines > 5)
+    lines = 5;
   return lines * AUDIO_UI_LYRIC_ROW_H;
 }
 
@@ -454,6 +454,21 @@ static int audio_lyric_layout(audio_ui_t *ui, int current_group, int count,
     cur = 0;
   const char *cur_text = preview_audio_lrc_group_text(cur);
   int cur_h = audio_lyric_measure_h(ui, cur_text);
+
+  /* Four or five rows: show the current lyric alone and use the full
+   * viewport; previous/next lines are omitted in this mode. */
+  if (cur_h > 3 * AUDIO_UI_LYRIC_ROW_H) {
+    int pad = (AUDIO_UI_LYRIC_VIEW_H - cur_h) / 2;
+    if (pad < 0)
+      pad = 0;
+    out[n].group = cur;
+    out[n].y = pad;
+    out[n].h = cur_h;
+    out[n].active = true;
+    n++;
+    return n;
+  }
+
   int total = AUDIO_UI_LYRIC_ROW_H + cur_h + AUDIO_UI_LYRIC_ROW_H;
   int pad = (AUDIO_UI_LYRIC_VIEW_H - total) / 2;
   if (pad < 0)

@@ -20,7 +20,7 @@
   - 歌手/专辑（单行省略）
   - 技术信息（格式/采样率/码率/声道，横向滚动）
   - 1px 分隔线
-  - 歌词窗口：`85px`（5 个 17px 行槽），布局为上方 1 行 + 当前行（最多 **3 行**，3 行时完整显示不省略）+ 下方 1 行；切换行保留 160ms 缓动动画。
+  - 歌词窗口：`85px`（5 个 17px 行槽）。当前句 1~3 行时显示“上一句 + 当前句 + 下一句”；当前句 4~5 行时自动扩展为全宽 5 行高度，并隐藏前后句；超过 5 行才省略；切换行保留 160ms 缓动动画。
 - **进度行**：当前时间 + 4px 细进度条 + 总时长。
 - **底部信息行**：仅图标状态（▶/⏸/⏹）、曲目序号、播放模式、EQ 预设、音量图标+百分比；无胶囊背景色。
 - 底部文字、时间、模式、EQ 均统一使用点阵字体 `ui_font_esplayfont`。
@@ -88,8 +88,10 @@
   - `AUDIO_UI_LYRIC_ROW_H = 17`
   - `AUDIO_UI_LYRIC_VIEW_H = 85`
   - `AUDIO_UI_LYRIC_POOL = 4`
-- 同步模式下显示：上一句 1 行 + 当前句（1~3 行）+ 下一句 1 行，3 行当前句正好占满 85px。
-- 当前句高度由 `audio_lyric_measure_h()` 按实际换行行数计算，最多 3 行；超过 3 行才使用省略号。
+- 同步模式下：
+  - 当前句为 1~3 行：上一句 1 行 + 当前句 + 下一句 1 行（3 行当前句正好占满 85px）。
+  - 当前句为 4~5 行：自动切换为仅显示当前句，使用完整 85px 视窗（4 行居中、5 行占满），不显示前后句。
+- 当前句高度由 `audio_lyric_measure_h()` 按实际换行行数计算，最多 5 行；超过 5 行才使用省略号。
 - 4 个 label 复用池 + 160ms 缓动滚动动画保留。
 
 ## 6. 设置页变更
@@ -104,15 +106,15 @@
 
 - 模拟器构建通过。
 - `python docs/verify_sim.py`：PASS。
-- 模拟器验证 135 文件：音频先起播，后台成功输出 `embedded png streamed 1280x1280 -> 160x160`。
-- 模拟器验证关闭 `Music Metadata` 后打开 135：音频正常启动，且不触发封面解码日志。
+- 模拟器验证大 PNG 封面歌曲：音频先起播，后台成功输出 `embedded png streamed 1280x1280 -> 160x160`。
+- 模拟器验证关闭 `Music Metadata` 后打开同一歌曲：音频正常启动，且不触发封面解码日志。
 - ESP32 固件构建通过（最新 C 代码已编译，按要求未烧录）。
 
 ### 待真机确认
 
-1. 135 大 PNG 在真机后台解码期间音频是否连续无卡顿；
+1. 大 PNG 封面歌曲在真机后台解码期间音频是否连续无卡顿；
 2. 快速连续切歌时后台线程结果丢弃、PSRAM 峰值是否稳定；
-3. 3 行当前歌词在 320×240 上的显示与动画效果；
+3. 3~5 行当前歌词在 320×240 上的显示与动画效果；
 4. 元数据开关在真机 NVS 持久化及播放中切换行为。
 
 ## 8. 关键文件索引
@@ -123,7 +125,7 @@
 | `esplay-sdk/hal-drivers/include/settings_types.h` | `SettingMusicMetadata` 枚举 |
 | `esplay-sdk/hal-drivers/settings.c` | NVS 设置键（`music_meta`） |
 | `launcher/main/preview/preview_audio/preview_audio.c` | 播放流程、异步元数据 worker、元数据开关、封面生命周期 |
-| `launcher/main/preview/preview_audio/preview_audio_ui.c/.h` | 播放器布局、歌词窗口（当前句最多 3 行）、封面显示 |
+| `launcher/main/preview/preview_audio/preview_audio_ui.c/.h` | 播放器布局、歌词窗口（当前句最多 5 行，4~5 行隐藏前后句）、封面显示 |
 | `launcher/main/preview/preview_image_decode.c/.h` | 图片解码、流式大 PNG、PSRAM 内存检查、解码互斥 |
 | `launcher/main/preview/preview_jpeg_progressive.c` | 渐进式/非常规 JPEG 低频解码与内存检查 |
 | `launcher/main/ui_font.c` | 像素字体与 Montserrat 图标基线修正包装 |
@@ -133,3 +135,5 @@
 | `launcher/port/sim/platform_thread_sim.c` | 模拟器 SDL 线程与互斥实现 |
 | `launcher/port/esp32/platform_mem_esp.c` | 堆统计（DRAM / DRAM+PSRAM） |
 | `docs/verify_sim.py` | 模拟器 UI 自动化回归脚本 |
+| `docs/screenshot_sim.py` | 模拟器自动截图 / 合成截图脚本（支持 `--track`、`--out`、`--compose`、`--region`、`--scale`） |
+| `docs/screenshots.png` | 功能截图总览（含最新音乐播放器界面） |

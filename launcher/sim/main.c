@@ -1,4 +1,5 @@
 #include "hal_display.h"
+#include "hal_display_sim.h"
 #include "hal_audio.h"
 #include "hal_input.h"
 #include "hal_storage.h"
@@ -19,6 +20,8 @@
 #define SDL_MAIN_HANDLED
 #include <SDL.h>
 #include <stdbool.h>
+#include <stdlib.h>
+#include <string.h>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -55,8 +58,31 @@ static void lvgl_log_cb(lv_log_level_t level, const char *buf) {
 }
 #endif
 
+static uint16_t s_last_frame[HAL_DISPLAY_WIDTH * HAL_DISPLAY_HEIGHT];
+
 static void lvgl_flush_cb(lv_display_t *disp, const lv_area_t *area,
                           uint8_t *px_map) {
+  int aw = area->x2 - area->x1 + 1;
+  int ah = area->y2 - area->y1 + 1;
+  if (area->x1 == 0 && area->y1 == 0 && aw == HAL_DISPLAY_WIDTH &&
+      ah == HAL_DISPLAY_HEIGHT) {
+    memcpy(s_last_frame, px_map,
+           (size_t)HAL_DISPLAY_WIDTH * HAL_DISPLAY_HEIGHT * 2);
+  } else if (aw > 0 && ah > 0) {
+    const uint16_t *src = (const uint16_t *)px_map;
+    for (int y = 0; y < ah; ++y) {
+      int dy = area->y1 + y;
+      if (dy < 0 || dy >= HAL_DISPLAY_HEIGHT)
+        continue;
+      int x0 = area->x1 < 0 ? 0 : area->x1;
+      int x1 = area->x2 >= HAL_DISPLAY_WIDTH ? HAL_DISPLAY_WIDTH - 1 : area->x2;
+      if (x1 < x0)
+        continue;
+      memcpy(&s_last_frame[dy * HAL_DISPLAY_WIDTH + x0],
+             src + (size_t)y * (size_t)aw + (x0 - area->x1),
+             (size_t)(x1 - x0 + 1) * 2);
+    }
+  }
   if (!ui_backlight_is_off())
     hal_display_flush(area->x1, area->y1, area->x2, area->y2, px_map);
   lv_display_flush_ready(disp);
@@ -123,6 +149,10 @@ int main(int argc, char **argv) {
   ui_home_create();
 
   uint32_t last_ms = platform_millis();
+  const char *shot_path = getenv("LAUNCHER_SIM_SCREENSHOT");
+  const char *shot_ms_env = getenv("LAUNCHER_SIM_SCREENSHOT_MS");
+  uint32_t shot_ms = shot_ms_env ? (uint32_t)strtoul(shot_ms_env, NULL, 10) : 0;
+  bool shot_done = false;
   bool running = true;
   while (running) {
     hal_input_poll();
@@ -139,6 +169,13 @@ int main(int argc, char **argv) {
     }
 
     uint32_t ms = lv_timer_handler();
+    if (shot_path && !shot_done && platform_millis() >= shot_ms) {
+      shot_done = sim_save_bmp_rgb565(shot_path, s_last_frame,
+                                      HAL_DISPLAY_WIDTH, HAL_DISPLAY_HEIGHT);
+      if (shot_done)
+        platform_log(PLATFORM_LOG_INFO, "sim", "screenshot saved: %s",
+                     shot_path);
+    }
     uint32_t max_delay = ui_backlight_is_on() ? 10 : 50;
     if (ms > max_delay)
       ms = max_delay;

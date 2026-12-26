@@ -62,12 +62,7 @@ cd d:\Projects\dev-hardware\esplay-neo-firmware\launcher\sim
 ## 文件数据（test_sd）
 
 - SD 根目录映射为：`launcher\sim\test_sd\`
-- 大目录回归（生成 512 文件）：
-
-```powershell
-cd d:\Projects\dev-hardware\esplay-neo-firmware\launcher\sim
-.\test_sd\generate_many.ps1
-```
+- 可在该目录放置图片、文本、音频等测试素材；大目录回归可使用目录内提供的大目录生成脚本（生成 512 个文件）。
 
 ## 设置持久化（Simulator）
 
