@@ -30,6 +30,7 @@ typedef enum {
   ROW_BACK = 0,
   ROW_BRIGHTNESS,
   ROW_VOLUME,
+  ROW_METADATA,
   ROW_THEME,
   ROW_BACKLIGHT_TIMEOUT,
   ROW_RESTART,
@@ -47,6 +48,7 @@ static settings_row_t s_focus_row = ROW_BRIGHTNESS;
 static lv_coord_t s_scroll_y = 0;
 static int32_t s_brightness = 70;
 static int32_t s_volume = 50;
+static int32_t s_music_metadata = 1;
 static int32_t s_theme = 0;
 static int32_t s_backlight_timeout = 30;
 static ui_chrome_t s_chrome;
@@ -88,6 +90,10 @@ static void settings_save_volume(void) {
   hal_audio_set_volume((uint8_t)s_volume);
 }
 
+static void settings_save_metadata(void) {
+  hal_settings_save(SettingMusicMetadata, s_music_metadata);
+}
+
 static void settings_save_theme(void) {
   hal_settings_save(SettingUiTheme, s_theme);
   ui_theme_set((int)s_theme);
@@ -117,6 +123,11 @@ static void settings_update_row_label(settings_row_t row) {
     snprintf(buf, sizeof(buf), "Volume: %ld%%", (long)s_volume);
     settings_label_set(s_row_labels[row], buf);
     break;
+  case ROW_METADATA:
+    settings_label_set(s_row_labels[row],
+                       s_music_metadata ? "Music Metadata: On"
+                                        : "Music Metadata: Off");
+    break;
   case ROW_THEME:
     snprintf(buf, sizeof(buf), "Theme: %s", ui_theme_name((int)s_theme));
     settings_label_set(s_row_labels[row], buf);
@@ -140,6 +151,7 @@ static void settings_update_row_labels(void) {
     return;
   settings_update_row_label(ROW_BRIGHTNESS);
   settings_update_row_label(ROW_VOLUME);
+  settings_update_row_label(ROW_METADATA);
   settings_update_row_label(ROW_THEME);
   settings_update_row_label(ROW_BACKLIGHT_TIMEOUT);
 }
@@ -166,7 +178,8 @@ static const input_repeat_config_t *settings_adjust_repeat_for_obj(lv_obj_t *obj
   settings_row_t row = settings_row_from_obj(obj);
   if (row == ROW_BRIGHTNESS || row == ROW_VOLUME)
     return &s_settings_adjust_repeat;
-  if (row == ROW_THEME || row == ROW_BACKLIGHT_TIMEOUT)
+  if (row == ROW_METADATA || row == ROW_THEME ||
+      row == ROW_BACKLIGHT_TIMEOUT)
     return &s_settings_discrete_repeat;
   return NULL;
 }
@@ -233,6 +246,12 @@ static bool settings_adjust_obj(lv_obj_t *obj, int delta, int scale) {
     settings_update_row_label(ROW_VOLUME);
     return true;
   }
+  if (row == ROW_METADATA) {
+    s_music_metadata = (delta > 0) ? 1 : 0;
+    settings_save_metadata();
+    settings_update_row_label(ROW_METADATA);
+    return true;
+  }
   if (row == ROW_THEME) {
     if (delta > 0)
       s_theme = (s_theme + 1) % UI_THEME_COUNT;
@@ -253,6 +272,12 @@ static bool settings_activate_obj(lv_obj_t *obj) {
   settings_row_t row = settings_row_from_obj(obj);
   if (row == ROW_BACK) {
     ui_home_create();
+    return true;
+  }
+  if (row == ROW_METADATA) {
+    s_music_metadata = !s_music_metadata;
+    settings_save_metadata();
+    settings_update_row_label(ROW_METADATA);
     return true;
   }
   if (row == ROW_RESTART) {
@@ -379,6 +404,10 @@ static int32_t settings_migrate_theme(int32_t theme) {
   return UI_THEME_DARK;
 }
 
+bool ui_settings_music_metadata_enabled(void) {
+  return s_music_metadata != 0;
+}
+
 void ui_settings_sync_volume(uint8_t volume) {
   if (volume > 100)
     volume = 100;
@@ -403,6 +432,12 @@ void ui_settings_load_persisted(void) {
     s_theme = 0;
   if (hal_settings_load(SettingBacklightTimeout, &s_backlight_timeout) != 0)
     s_backlight_timeout = 30;
+  if (hal_settings_load(SettingMusicMetadata, &s_music_metadata) != 0)
+    s_music_metadata = 1;
+  if (s_music_metadata)
+    s_music_metadata = 1;
+  else
+    s_music_metadata = 0;
   s_theme = settings_migrate_theme(s_theme);
 
   if (s_brightness < 10)
@@ -482,6 +517,7 @@ void ui_settings_create(void) {
       {ROW_BACK, LV_SYMBOL_LEFT, "Back"},
       {ROW_BRIGHTNESS, LV_SYMBOL_IMAGE, "Brightness"},
       {ROW_VOLUME, LV_SYMBOL_VOLUME_MAX, "Volume"},
+      {ROW_METADATA, LV_SYMBOL_FILE, "Music Metadata"},
       {ROW_THEME, LV_SYMBOL_TINT, "Theme"},
       {ROW_BACKLIGHT_TIMEOUT, LV_SYMBOL_EYE_OPEN, "Screen Off"},
       {ROW_RESTART, LV_SYMBOL_REFRESH, "Reboot"},

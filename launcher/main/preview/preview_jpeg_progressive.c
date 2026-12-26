@@ -104,7 +104,7 @@ static bool pj_memory_ok(uint64_t total_need, uint64_t largest_alloc) {
   (void)largest_alloc;
   return true;
 #else
-  return (uint64_t)platform_free_heap() >= total_need &&
+  return (uint64_t)platform_free_heap_all() >= total_need &&
          (uint64_t)platform_largest_free_block() >= largest_alloc;
 #endif
 }

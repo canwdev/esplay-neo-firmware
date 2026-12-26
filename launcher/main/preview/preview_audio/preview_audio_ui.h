@@ -15,8 +15,8 @@ extern "C" {
 #define AUDIO_UI_LYRIC_ROW_H 17
 #define AUDIO_UI_LYRIC_VIEW_H (AUDIO_UI_LYRIC_ROWS * AUDIO_UI_LYRIC_ROW_H)
 #define AUDIO_UI_LYRIC_POOL 4
-#define AUDIO_UI_COVER_BOX_SIZE 56
-#define AUDIO_UI_COVER_MAX_DIM  54
+#define AUDIO_UI_COVER_BOX_SIZE 160
+#define AUDIO_UI_COVER_MAX_DIM  160
 
 /* ------------------------------------------------------------------ state */
 
@@ -35,7 +35,7 @@ typedef struct {
   lv_obj_t *mode_label;
   lv_obj_t *cover_box;
   lv_obj_t *cover_img;
-  lv_obj_t *cover_placeholder;
+  lv_obj_t *meta_col;
   lv_image_dsc_t cover_dsc;
   bool     cover_has;
   lv_obj_t *lyric_viewport;
@@ -49,6 +49,7 @@ typedef struct {
   uint32_t last_dur_sec;
   bool     last_paused;
   bool     last_playing;
+  bool     last_status_valid;
   int      last_track_index;
   int      last_track_count;
   char     last_tech_text[128];
@@ -101,11 +102,11 @@ void audio_ui_reset_track(audio_ui_t *ui);
 /** Update only the volume label if it changed. */
 void audio_ui_set_volume(audio_ui_t *ui, uint8_t volume);
 
-/** Show an RGB565 cover image at the top-right corner of the player card. */
+/** Show an RGB565 cover image in the large cover frame. */
 void audio_ui_set_cover(audio_ui_t *ui, const void *pixels, int32_t width,
                         int32_t height);
 
-/** Clear the cover and show the placeholder icon. */
+/** Clear the cover; hides the cover frame and expands the text column. */
 void audio_ui_clear_cover(audio_ui_t *ui);
 
 /** Update the scrolling multi-line lyric window for @a current_group. */
@@ -114,7 +115,7 @@ void audio_ui_update_lyrics(audio_ui_t *ui, int current_group, bool force);
 /** Detach chrome and null-out all widget pointers. */
 void audio_ui_close(audio_ui_t *ui);
 
-/** Update the chrome title and top-of-card title label. */
+/** Update the track title label. */
 void audio_ui_set_title(audio_ui_t *ui, const char *text);
 
 /** Update the mode label when the play mode changes. */

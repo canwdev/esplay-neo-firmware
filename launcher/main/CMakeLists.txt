@@ -32,6 +32,7 @@ idf_component_register(
         "../port/esp32/hal_system_esp.c"
         "../port/esp32/platform_log_esp.c"
         "../port/esp32/platform_mem_esp.c"
+        "../port/esp32/platform_thread_esp.c"
         "../port/esp32/platform_time_esp.c"
     INCLUDE_DIRS "." "preview" "preview/preview_audio" "../hal" "../port/esp32"
     REQUIRES esp_timer hal-drivers lvgl nvs_flash spi_flash)

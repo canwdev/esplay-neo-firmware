@@ -23,6 +23,10 @@ uint32_t platform_free_heap(void) {
   return SIM_FREE_HEAP_BYTES;
 }
 
+uint32_t platform_free_heap_all(void) {
+  return SIM_FREE_HEAP_BYTES;
+}
+
 uint32_t platform_largest_free_block(void) {
   return SIM_FREE_HEAP_BYTES;
 }

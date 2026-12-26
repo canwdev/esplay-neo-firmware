@@ -31,6 +31,10 @@ typedef struct {
 
 image_kind_t image_kind_for_path(const char *path);
 
+/** Initialize decode-time synchronization and LVGL draw-buffer handlers.
+ * Call once on the UI thread before any image decode. */
+void image_decode_init(void);
+
 /* Decode a JPEG/PNG image into an RGB565 buffer, or open a GIF and decode its
  * first frame. The decoded buffer is capped to max_w x max_h while preserving
  * aspect ratio. GIF canvas dimensions are preserved (bounded by the decoder and

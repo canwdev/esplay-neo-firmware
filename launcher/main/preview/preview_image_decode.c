@@ -3,6 +3,7 @@
 
 #include "platform_log.h"
 #include "platform_mem.h"
+#include "platform_thread.h"
 
 #ifdef TARGET_SIM
 #include "sim_compat.h"
@@ -146,7 +147,9 @@ static bool image_memory_ok(uint64_t total_need, uint64_t largest_alloc) {
   (void)largest_alloc;
   return true;
 #else
-  return (uint64_t)platform_free_heap() >= total_need &&
+  /* Allocations prefer PSRAM, so check the combined 8-bit heap rather than
+   * only the default (internal DRAM) heap returned by platform_free_heap(). */
+  return (uint64_t)platform_free_heap_all() >= total_need &&
          (uint64_t)platform_largest_free_block() >= largest_alloc;
 #endif
 }
@@ -170,6 +173,14 @@ static void image_ensure_image_cache_handlers(void) {
                             image_draw_buf_malloc, image_draw_buf_free, NULL,
                             NULL, NULL, NULL, NULL);
   inited = true;
+}
+
+static void *s_decode_mutex;
+
+void image_decode_init(void) {
+  if (!s_decode_mutex)
+    s_decode_mutex = platform_mutex_create();
+  image_ensure_image_cache_handlers();
 }
 
 static void image_fit_dimensions(int32_t src_w, int32_t src_h, int32_t max_w,
@@ -797,11 +808,50 @@ static bool png_thumb_feed(png_thumb_ctx_t *c, const uint8_t *buf, size_t len) {
 }
 
 #ifdef ESP_PLATFORM
-static int png_thumb_tinfl_cb(const void *buf, int len, void *user) {
-  return png_thumb_feed((png_thumb_ctx_t *)user, (const uint8_t *)buf,
-                        (size_t)len)
-             ? 1
-             : 0;
+static bool png_thumb_inflate_tinfl(const uint8_t *idat, size_t idat_len,
+                                    png_thumb_ctx_t *ctx) {
+  /* Use the low-level tinfl API with a heap-allocated (PSRAM) decompressor
+   * and 32KB dictionary. tinfl_decompress_mem_to_callback() puts a large
+   * decompressor on the stack and mallocs its dictionary from internal RAM,
+   * which is unreliable on the 8KB main task stack. */
+  tinfl_decompressor *decomp =
+      (tinfl_decompressor *)platform_malloc_prefer_psram(sizeof(*decomp));
+  uint8_t *dict =
+      (uint8_t *)platform_malloc_prefer_psram(TINFL_LZ_DICT_SIZE);
+  if (!decomp || !dict) {
+    platform_free(dict);
+    platform_free(decomp);
+    return false;
+  }
+  tinfl_init(decomp);
+  size_t in_ofs = 0;
+  size_t dict_ofs = 0;
+  bool ok = false;
+  for (;;) {
+    size_t in_size = idat_len - in_ofs;
+    size_t out_size = TINFL_LZ_DICT_SIZE - dict_ofs;
+    tinfl_status status = tinfl_decompress(
+        decomp, idat + in_ofs, &in_size, dict, dict + dict_ofs, &out_size,
+        TINFL_FLAG_PARSE_ZLIB_HEADER);
+    in_ofs += in_size;
+    if (out_size > 0 &&
+        !png_thumb_feed(ctx, dict + dict_ofs, out_size)) {
+      ok = false;
+      break;
+    }
+    if (status != TINFL_STATUS_HAS_MORE_OUTPUT) {
+      ok = (status == TINFL_STATUS_DONE);
+      break;
+    }
+    if (out_size == 0) {
+      ok = false;
+      break;
+    }
+    dict_ofs = (dict_ofs + out_size) & (TINFL_LZ_DICT_SIZE - 1);
+  }
+  platform_free(dict);
+  platform_free(decomp);
+  return ok;
 }
 #endif
 
@@ -888,11 +938,8 @@ static bool image_open_png_mem_stream(const uint8_t *data, size_t file_size,
 
   bool ok = false;
 #ifdef ESP_PLATFORM
-  size_t zlen = idat_len;
-  int rc = tinfl_decompress_mem_to_callback(idat, &zlen, png_thumb_tinfl_cb,
-                                             &ctx,
-                                             TINFL_FLAG_PARSE_ZLIB_HEADER);
-  ok = (rc == 1) && ctx.y == ctx.src_h && ctx.next_dy == ctx.dst_h;
+  ok = png_thumb_inflate_tinfl(idat, idat_len, &ctx) &&
+       ctx.y == ctx.src_h && ctx.next_dy == ctx.dst_h;
 #else
   (void)png_thumb_feed;
   unsigned char *raw = NULL;
@@ -1186,16 +1233,25 @@ bool image_document_open(const char *path, image_kind_t kind, int32_t max_w,
   if (!path || !doc || max_w <= 0 || max_h <= 0)
     return false;
   memset(doc, 0, sizeof(*doc));
+  if (s_decode_mutex)
+    platform_mutex_lock(s_decode_mutex);
+  bool ok = false;
   switch (kind) {
   case IMAGE_KIND_JPEG:
-    return image_open_jpeg(path, max_w, max_h, doc);
+    ok = image_open_jpeg(path, max_w, max_h, doc);
+    break;
   case IMAGE_KIND_PNG:
-    return image_open_png(path, max_w, max_h, doc);
+    ok = image_open_png(path, max_w, max_h, doc);
+    break;
   case IMAGE_KIND_GIF:
-    return image_open_gif(path, doc);
+    ok = image_open_gif(path, doc);
+    break;
   default:
-    return false;
+    break;
   }
+  if (s_decode_mutex)
+    platform_mutex_unlock(s_decode_mutex);
+  return ok;
 }
 
 bool image_document_open_mem(const uint8_t *data, size_t size,
@@ -1204,14 +1260,22 @@ bool image_document_open_mem(const uint8_t *data, size_t size,
   if (!data || size == 0 || !doc || max_w <= 0 || max_h <= 0)
     return false;
   memset(doc, 0, sizeof(*doc));
+  if (s_decode_mutex)
+    platform_mutex_lock(s_decode_mutex);
+  bool ok = false;
   switch (kind) {
   case IMAGE_KIND_JPEG:
-    return image_open_jpeg_mem(data, size, max_w, max_h, doc);
+    ok = image_open_jpeg_mem(data, size, max_w, max_h, doc);
+    break;
   case IMAGE_KIND_PNG:
-    return image_open_png_mem(data, size, max_w, max_h, doc);
+    ok = image_open_png_mem(data, size, max_w, max_h, doc);
+    break;
   default:
-    return false;
+    break;
   }
+  if (s_decode_mutex)
+    platform_mutex_unlock(s_decode_mutex);
+  return ok;
 }
 
 bool image_document_next_gif_frame(image_document_t *doc, int32_t *delay_ms) {

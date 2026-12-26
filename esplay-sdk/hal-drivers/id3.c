@@ -15,6 +15,8 @@
 
 #ifdef ESP_PLATFORM
 #include "esp_heap_caps.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #endif
 
 /* ---- platform fopen (UTF-8 paths on Windows) ------------------------- */
@@ -171,10 +173,26 @@ static bool read_apic_frame(FILE *f, uint32_t fsize, mp3_tags_t *out) {
   uint8_t *picture = (uint8_t *)id3_picture_alloc(data_len);
   if (!picture)
     return false;
-  if (fseek(f, data_pos, SEEK_SET) != 0 ||
-      fread(picture, 1, data_len, f) != data_len) {
+  if (fseek(f, data_pos, SEEK_SET) != 0) {
     free(picture);
     return false;
+  }
+  /* Read large embedded covers in small chunks and yield between chunks so
+   * background metadata parsing cannot starve the audio task's SD reads. */
+  size_t done = 0;
+  while (done < data_len) {
+    size_t chunk = data_len - done;
+    if (chunk > 8192u)
+      chunk = 8192u;
+    if (fread(picture + done, 1, chunk, f) != chunk) {
+      free(picture);
+      return false;
+    }
+    done += chunk;
+#ifdef ESP_PLATFORM
+    if (done < data_len)
+      taskYIELD();
+#endif
   }
 
   free(out->picture);

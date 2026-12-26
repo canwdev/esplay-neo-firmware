@@ -44,6 +44,7 @@ add_executable(launcher_sim
   ../port/sim/hal_system_sim.c
   ../port/sim/platform_log_sim.c
   ../port/sim/platform_mem_sim.c
+  ../port/sim/platform_thread_sim.c
   ../port/sim/platform_time_sim.c
   ../main/ui_font.c
   ../main/fonts/ui_font_esplayfont.c

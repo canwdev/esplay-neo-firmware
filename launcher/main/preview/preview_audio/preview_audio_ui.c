@@ -22,6 +22,47 @@
 
 static void audio_lyric_anim_cb(void *var, int32_t value);
 
+static lv_obj_t *audio_ui_chip_create(lv_obj_t *parent, lv_obj_t **label_out,
+                                      const char *text, bool accent) {
+  lv_obj_t *chip = lv_obj_create(parent);
+  lv_obj_remove_style_all(chip);
+  lv_obj_set_size(chip, LV_SIZE_CONTENT, 18);
+  lv_obj_set_flex_flow(chip, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(chip, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER,
+                        LV_FLEX_ALIGN_CENTER);
+  lv_obj_set_style_bg_opa(chip, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_pad_hor(chip, 2, 0);
+  lv_obj_set_style_pad_ver(chip, 0, 0);
+  lv_obj_remove_flag(chip, LV_OBJ_FLAG_SCROLLABLE);
+
+  lv_obj_t *lbl = lv_label_create(chip);
+  lv_label_set_text(lbl, text);
+  if (accent)
+    ui_theme_style_label_accent(lbl);
+  else
+    ui_theme_style_label_secondary(lbl);
+  *label_out = lbl;
+  return chip;
+}
+
+static void audio_ui_apply_cover_layout(audio_ui_t *ui, bool show_cover) {
+  if (!ui || !ui->meta_col || !ui->cover_box)
+    return;
+  if (!lv_obj_is_valid(ui->meta_col) || !lv_obj_is_valid(ui->cover_box))
+    return;
+  if (show_cover) {
+    lv_obj_remove_flag(ui->cover_box, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_pos(ui->meta_col, 168, 20);
+    lv_obj_set_size(ui->meta_col, 148, 160);
+  } else {
+    lv_obj_add_flag(ui->cover_box, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_pos(ui->meta_col, 8, 20);
+    lv_obj_set_size(ui->meta_col, 304, 160);
+  }
+  /* Width changes affect lyric wrapping; force a lyric layout refresh. */
+  ui->lyric_count = -1;
+}
+
 static void audio_ui_label_set(lv_obj_t *lbl, const char *text) {
   if (!lbl || !lv_obj_is_valid(lbl) || !text)
     return;
@@ -59,86 +100,77 @@ bool audio_ui_build(audio_ui_t *ui, lv_obj_t *screen,
 
   ui->chrome = ui_chrome_create(screen, "Music Player");
 
-  lv_obj_t *card = lv_obj_create(screen);
-  lv_obj_remove_style_all(card);
-  ui_theme_style_panel(card);
-  lv_obj_set_size(card, LV_PCT(98), 160);
-  lv_obj_align(card, LV_ALIGN_TOP_MID, 0, ui_chrome_body_top());
-  lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
-  lv_obj_set_flex_align(card, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START,
-                        LV_FLEX_ALIGN_START);
-  lv_obj_set_style_pad_hor(card, 6, 0);
-  lv_obj_set_style_pad_ver(card, 4, 0);
-  lv_obj_set_style_pad_row(card, 2, 0);
-
-  /* header row: metadata on the left, cover art at top-right */
-  lv_obj_t *header_row = lv_obj_create(card);
-  lv_obj_remove_style_all(header_row);
-  lv_obj_set_size(header_row, LV_PCT(100), AUDIO_UI_COVER_BOX_SIZE);
-  lv_obj_set_flex_flow(header_row, LV_FLEX_FLOW_ROW);
-  lv_obj_set_flex_align(header_row, LV_FLEX_ALIGN_START,
-                        LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-  lv_obj_set_style_pad_all(header_row, 0, 0);
-  lv_obj_set_style_pad_column(header_row, 4, 0);
-  lv_obj_remove_flag(header_row, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_remove_flag(header_row, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
-
-  lv_obj_t *meta_col = lv_obj_create(header_row);
-  lv_obj_remove_style_all(meta_col);
-  lv_obj_set_height(meta_col, LV_PCT(100));
-  lv_obj_set_flex_grow(meta_col, 1);
-  lv_obj_set_flex_flow(meta_col, LV_FLEX_FLOW_COLUMN);
-  lv_obj_set_flex_align(meta_col, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START,
-                        LV_FLEX_ALIGN_START);
-  lv_obj_set_style_pad_all(meta_col, 0, 0);
-  lv_obj_set_style_pad_row(meta_col, 2, 0);
-  lv_obj_remove_flag(meta_col, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_remove_flag(meta_col, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
-
-  ui->tag_title_label = lv_label_create(meta_col);
-  lv_obj_set_width(ui->tag_title_label, LV_PCT(100));
-  lv_label_set_long_mode(ui->tag_title_label, LV_LABEL_LONG_MODE_DOTS);
-  lv_label_set_text(ui->tag_title_label, title);
-  ui_theme_style_label_primary(ui->tag_title_label);
-
-  ui->tag_artist_label = lv_label_create(meta_col);
-  lv_obj_set_width(ui->tag_artist_label, LV_PCT(100));
-  lv_label_set_long_mode(ui->tag_artist_label, LV_LABEL_LONG_MODE_DOTS);
-  lv_label_set_text(ui->tag_artist_label, artist);
-  ui_theme_style_label_secondary(ui->tag_artist_label);
-
-  ui->tech_label = lv_label_create(meta_col);
-  lv_obj_set_width(ui->tech_label, LV_PCT(100));
-  lv_label_set_long_mode(ui->tech_label, LV_LABEL_LONG_MODE_SCROLL_CIRCULAR);
-  lv_label_set_text(ui->tech_label, "");
-  ui_theme_style_label_secondary(ui->tech_label);
-
-  ui->cover_box = lv_obj_create(header_row);
+  /* ---- large cover frame (left) ---- */
+  ui->cover_box = lv_obj_create(screen);
   lv_obj_remove_style_all(ui->cover_box);
-  ui_theme_style_panel(ui->cover_box);
+  lv_obj_set_pos(ui->cover_box, 4, 20);
   lv_obj_set_size(ui->cover_box, AUDIO_UI_COVER_BOX_SIZE,
                   AUDIO_UI_COVER_BOX_SIZE);
+  lv_obj_set_style_bg_color(ui->cover_box, ui_theme_color_panel(), 0);
+  lv_obj_set_style_bg_opa(ui->cover_box, LV_OPA_COVER, 0);
+  lv_obj_set_style_border_color(ui->cover_box, ui_theme_color_text_dim(), 0);
+  lv_obj_set_style_border_width(ui->cover_box, 1, 0);
+  lv_obj_set_style_border_opa(ui->cover_box, LV_OPA_30, 0);
+  lv_obj_set_style_radius(ui->cover_box, 10, 0);
+  lv_obj_set_style_clip_corner(ui->cover_box, true, 0);
+  lv_obj_set_style_shadow_color(ui->cover_box, ui_theme_color_accent(), 0);
+  lv_obj_set_style_shadow_width(ui->cover_box, 12, 0);
+  lv_obj_set_style_shadow_opa(ui->cover_box, LV_OPA_10, 0);
+  lv_obj_set_style_shadow_offset_y(ui->cover_box, 2, 0);
   lv_obj_set_style_pad_all(ui->cover_box, 0, 0);
-  lv_obj_set_style_radius(ui->cover_box, 2, 0);
   lv_obj_remove_flag(ui->cover_box, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_remove_flag(ui->cover_box, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+  lv_obj_add_flag(ui->cover_box, LV_OBJ_FLAG_HIDDEN);
 
   ui->cover_img = lv_image_create(ui->cover_box);
   lv_obj_set_size(ui->cover_img, LV_PCT(100), LV_PCT(100));
   lv_image_set_inner_align(ui->cover_img, LV_IMAGE_ALIGN_CENTER);
   lv_obj_add_flag(ui->cover_img, LV_OBJ_FLAG_HIDDEN);
-
-  ui->cover_placeholder = lv_label_create(ui->cover_box);
-  lv_label_set_text(ui->cover_placeholder, LV_SYMBOL_AUDIO);
-  lv_obj_set_style_text_font(ui->cover_placeholder, ui_font_icon(), 0);
-  ui_theme_style_label_accent(ui->cover_placeholder);
-  lv_obj_center(ui->cover_placeholder);
   ui->cover_has = false;
   memset(&ui->cover_dsc, 0, sizeof(ui->cover_dsc));
 
-  /* clipped lyric viewport: 1 line above + current (up to 2 lines) + 1 below */
-  ui->lyric_viewport = lv_obj_create(card);
+  /* ---- right column: metadata + clipped multi-line lyric window ---- */
+  ui->meta_col = lv_obj_create(screen);
+  lv_obj_t *meta_col = ui->meta_col;
+  lv_obj_remove_style_all(meta_col);
+  lv_obj_set_pos(meta_col, 8, 20);
+  lv_obj_set_size(meta_col, 304, 160);
+  lv_obj_set_style_pad_all(meta_col, 0, 0);
+  lv_obj_remove_flag(meta_col, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_remove_flag(meta_col, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+
+  ui->tag_title_label = lv_label_create(meta_col);
+  lv_obj_set_pos(ui->tag_title_label, 0, 0);
+  lv_obj_set_size(ui->tag_title_label, LV_PCT(100), 20);
+  lv_label_set_long_mode(ui->tag_title_label, LV_LABEL_LONG_MODE_DOTS);
+  lv_label_set_text(ui->tag_title_label, title);
+  ui_theme_style_label_primary(ui->tag_title_label);
+
+  ui->tag_artist_label = lv_label_create(meta_col);
+  lv_obj_set_pos(ui->tag_artist_label, 0, 22);
+  lv_obj_set_size(ui->tag_artist_label, LV_PCT(100), 18);
+  lv_label_set_long_mode(ui->tag_artist_label, LV_LABEL_LONG_MODE_DOTS);
+  lv_label_set_text(ui->tag_artist_label, artist);
+  ui_theme_style_label_secondary(ui->tag_artist_label);
+
+  ui->tech_label = lv_label_create(meta_col);
+  lv_obj_set_pos(ui->tech_label, 0, 42);
+  lv_obj_set_size(ui->tech_label, LV_PCT(100), 16);
+  lv_label_set_long_mode(ui->tech_label, LV_LABEL_LONG_MODE_SCROLL_CIRCULAR);
+  lv_label_set_text(ui->tech_label, "");
+  ui_theme_style_label_secondary(ui->tech_label);
+
+  lv_obj_t *divider = lv_obj_create(meta_col);
+  lv_obj_remove_style_all(divider);
+  lv_obj_set_pos(divider, 0, 68);
+  lv_obj_set_size(divider, LV_PCT(100), 1);
+  lv_obj_set_style_bg_color(divider, ui_theme_color_text_dim(), 0);
+  lv_obj_set_style_bg_opa(divider, LV_OPA_20, 0);
+  lv_obj_remove_flag(divider, LV_OBJ_FLAG_SCROLLABLE);
+
+  ui->lyric_viewport = lv_obj_create(meta_col);
   lv_obj_remove_style_all(ui->lyric_viewport);
+  lv_obj_set_pos(ui->lyric_viewport, 0, 75);
   lv_obj_set_size(ui->lyric_viewport, LV_PCT(100), AUDIO_UI_LYRIC_VIEW_H);
   lv_obj_set_style_pad_all(ui->lyric_viewport, 0, 0);
   lv_obj_set_style_border_width(ui->lyric_viewport, 0, 0);
@@ -154,92 +186,90 @@ bool audio_ui_build(audio_ui_t *ui, lv_obj_t *screen,
     ui_theme_style_label_secondary(row);
     ui_theme_style_label_row(row, AUDIO_UI_LYRIC_ROW_H);
     lv_obj_set_style_pad_hor(row, 4, 0);
-    lv_obj_set_style_radius(row, 2, 0);
+    lv_obj_set_style_radius(row, 4, 0);
+    lv_obj_set_style_bg_color(row, ui_theme_color_accent(), 0);
     lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
     lv_obj_add_flag(row, LV_OBJ_FLAG_HIDDEN);
     ui->lyric_rows[i] = row;
   }
 
-  /* ---- time row: pos / status / dur (space-between) ---- */
-  lv_obj_t *time_row = lv_obj_create(screen);
-  lv_obj_remove_style_all(time_row);
-  lv_obj_set_size(time_row, LV_PCT(100), 22);
-  lv_obj_align(time_row, LV_ALIGN_BOTTOM_MID, 0, -34);
-  lv_obj_set_flex_flow(time_row, LV_FLEX_FLOW_ROW);
-  lv_obj_set_flex_align(time_row, LV_FLEX_ALIGN_SPACE_BETWEEN,
+  /* ---- progress line: pos / thin bar / dur ---- */
+  lv_obj_t *progress_row = lv_obj_create(screen);
+  lv_obj_remove_style_all(progress_row);
+  lv_obj_set_pos(progress_row, 8, 192);
+  lv_obj_set_size(progress_row, 304, 18);
+  lv_obj_set_flex_flow(progress_row, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(progress_row, LV_FLEX_ALIGN_START,
                         LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-  lv_obj_set_style_pad_hor(time_row, 6, 0);
+  lv_obj_set_style_pad_all(progress_row, 0, 0);
+  lv_obj_set_style_pad_column(progress_row, 6, 0);
+  lv_obj_remove_flag(progress_row, LV_OBJ_FLAG_SCROLLABLE);
 
-  ui->time_pos_label = lv_label_create(time_row);
+  ui->time_pos_label = lv_label_create(progress_row);
   lv_label_set_text(ui->time_pos_label, "0:00");
   ui_theme_style_label_secondary(ui->time_pos_label);
 
-  ui->status_label = lv_label_create(time_row);
-  lv_label_set_text(ui->status_label, LV_SYMBOL_PLAY " Playing");
-  ui_theme_style_label_primary(ui->status_label);
+  ui->progress_bar = lv_bar_create(progress_row);
+  lv_obj_set_height(ui->progress_bar, 4);
+  lv_obj_set_flex_grow(ui->progress_bar, 1);
+  lv_bar_set_range(ui->progress_bar, 0, 100);
+  ui_theme_style_bar(ui->progress_bar);
+  lv_obj_set_style_bg_opa(ui->progress_bar, LV_OPA_20, LV_PART_MAIN);
+  lv_obj_set_style_radius(ui->progress_bar, 2, LV_PART_MAIN);
+  lv_obj_set_style_radius(ui->progress_bar, 2, LV_PART_INDICATOR);
 
-  ui->time_dur_label = lv_label_create(time_row);
+  ui->time_dur_label = lv_label_create(progress_row);
   lv_label_set_text(ui->time_dur_label, "0:00");
   ui_theme_style_label_secondary(ui->time_dur_label);
 
-  /* ---- progress bar (full width) ---- */
-  ui->progress_bar = lv_bar_create(screen);
-  lv_obj_set_size(ui->progress_bar, LV_PCT(96), 10);
-  lv_bar_set_range(ui->progress_bar, 0, 100);
-  ui_theme_style_bar(ui->progress_bar);
-  lv_obj_align(ui->progress_bar, LV_ALIGN_BOTTOM_MID, 0, -22);
-
-  /* ---- info row (justify-between via spacers, vol icon+% grouped) ---- */
-  lv_obj_t *info_row = lv_obj_create(screen);
-  lv_obj_remove_style_all(info_row);
-  lv_obj_set_size(info_row, LV_PCT(100), 22);
-  lv_obj_align(info_row, LV_ALIGN_BOTTOM_MID, 0, -0);
-  lv_obj_set_flex_flow(info_row, LV_FLEX_FLOW_ROW);
-  lv_obj_set_flex_align(info_row, LV_FLEX_ALIGN_START,
+  /* ---- footer: status icon / track / mode+EQ / volume (no backgrounds) ---- */
+  lv_obj_t *footer = lv_obj_create(screen);
+  lv_obj_remove_style_all(footer);
+  lv_obj_set_pos(footer, 8, 214);
+  lv_obj_set_size(footer, 304, 18);
+  lv_obj_set_flex_flow(footer, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(footer, LV_FLEX_ALIGN_START,
                         LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-  lv_obj_set_style_pad_hor(info_row, 6, 0);
-  lv_obj_set_style_pad_column(info_row, 4, 0);
+  lv_obj_set_style_pad_all(footer, 0, 0);
+  lv_obj_set_style_pad_column(footer, 4, 0);
+  lv_obj_remove_flag(footer, LV_OBJ_FLAG_SCROLLABLE);
 
-  ui->track_label = lv_label_create(info_row);
+  lv_obj_t *status_pill = lv_obj_create(footer);
+  lv_obj_remove_style_all(status_pill);
+  lv_obj_set_size(status_pill, 18, 18);
+  lv_obj_set_flex_flow(status_pill, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(status_pill, LV_FLEX_ALIGN_CENTER,
+                        LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_obj_set_style_bg_opa(status_pill, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_pad_all(status_pill, 0, 0);
+  lv_obj_remove_flag(status_pill, LV_OBJ_FLAG_SCROLLABLE);
+
+  ui->status_label = lv_label_create(status_pill);
+  lv_label_set_text(ui->status_label, LV_SYMBOL_PLAY);
+  ui_theme_style_label_accent(ui->status_label);
+
+  ui->track_label = lv_label_create(footer);
   lv_label_set_text(ui->track_label, "1/1");
   ui_theme_style_label_secondary(ui->track_label);
 
-  /* spacer between track and mode */
-  lv_obj_t *sp0 = lv_obj_create(info_row);
-  lv_obj_remove_style_all(sp0);
-  lv_obj_set_flex_grow(sp0, 1);
-  lv_obj_set_height(sp0, 1);
+  lv_obj_t *spacer = lv_obj_create(footer);
+  lv_obj_remove_style_all(spacer);
+  lv_obj_set_flex_grow(spacer, 1);
+  lv_obj_set_height(spacer, 1);
 
-  ui->mode_label = lv_label_create(info_row);
-  lv_label_set_text(ui->mode_label, play_mode_text(play_mode));
-  ui_theme_style_label_secondary(ui->mode_label);
+  audio_ui_chip_create(footer, &ui->mode_label, play_mode_text(play_mode),
+                       false);
+  audio_ui_chip_create(footer, &ui->eq_label, eq_name, true);
 
-  /* spacer between mode and eq */
-  lv_obj_t *sp1 = lv_obj_create(info_row);
-  lv_obj_remove_style_all(sp1);
-  lv_obj_set_flex_grow(sp1, 1);
-  lv_obj_set_height(sp1, 1);
-
-  ui->eq_label = lv_label_create(info_row);
-  lv_label_set_text(ui->eq_label, eq_name);
-  ui_theme_style_label_accent(ui->eq_label);
-
-  /* spacer between eq and volume group */
-  lv_obj_t *sp2 = lv_obj_create(info_row);
-  lv_obj_remove_style_all(sp2);
-  lv_obj_set_flex_grow(sp2, 1);
-  lv_obj_set_height(sp2, 1);
-
-  /* volume group: icon + % together */
-  lv_obj_t *vol_group = lv_obj_create(info_row);
+  lv_obj_t *vol_group = lv_obj_create(footer);
+  lv_obj_remove_style_all(vol_group);
   lv_obj_set_size(vol_group, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
   lv_obj_set_flex_flow(vol_group, LV_FLEX_FLOW_ROW);
   lv_obj_set_flex_align(vol_group, LV_FLEX_ALIGN_START,
                         LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
   lv_obj_set_style_pad_all(vol_group, 0, 0);
   lv_obj_set_style_pad_column(vol_group, 2, 0);
-  lv_obj_set_style_border_width(vol_group, 0, 0);
-  lv_obj_set_style_bg_opa(vol_group, LV_OPA_TRANSP, 0);
+  lv_obj_remove_flag(vol_group, LV_OBJ_FLAG_SCROLLABLE);
 
   lv_obj_t *vol_icon = lv_label_create(vol_group);
   lv_label_set_text(vol_icon, LV_SYMBOL_VOLUME_MAX);
@@ -258,6 +288,7 @@ bool audio_ui_build(audio_ui_t *ui, lv_obj_t *screen,
   ui->last_dur_sec        = UINT32_MAX;
   ui->last_paused         = false;
   ui->last_playing        = false;
+  ui->last_status_valid   = false;
   ui->last_track_index    = -1;
   ui->last_track_count    = -1;
   ui->last_tech_text[0]   = '\0';
@@ -268,6 +299,7 @@ bool audio_ui_build(audio_ui_t *ui, lv_obj_t *screen,
   for (int i = 0; i < AUDIO_UI_LYRIC_POOL; i++)
     ui->lyric_row_group[i] = AUDIO_UI_LYRIC_SENTINEL;
 
+  audio_ui_apply_cover_layout(ui, false);
   return true;
 }
 
@@ -316,9 +348,8 @@ void audio_ui_clear_cover(audio_ui_t *ui) {
     lv_image_set_src(ui->cover_img, NULL);
     lv_obj_add_flag(ui->cover_img, LV_OBJ_FLAG_HIDDEN);
   }
-  if (ui->cover_placeholder && lv_obj_is_valid(ui->cover_placeholder))
-    lv_obj_remove_flag(ui->cover_placeholder, LV_OBJ_FLAG_HIDDEN);
   ui->cover_has = false;
+  audio_ui_apply_cover_layout(ui, false);
 }
 
 void audio_ui_set_cover(audio_ui_t *ui, const void *pixels, int32_t width,
@@ -345,9 +376,8 @@ void audio_ui_set_cover(audio_ui_t *ui, const void *pixels, int32_t width,
   lv_image_cache_drop(&ui->cover_dsc);
   lv_image_set_src(ui->cover_img, &ui->cover_dsc);
   lv_obj_remove_flag(ui->cover_img, LV_OBJ_FLAG_HIDDEN);
-  if (ui->cover_placeholder && lv_obj_is_valid(ui->cover_placeholder))
-    lv_obj_add_flag(ui->cover_placeholder, LV_OBJ_FLAG_HIDDEN);
   ui->cover_has = true;
+  audio_ui_apply_cover_layout(ui, true);
 }
 
 static void audio_lyric_row_style(lv_obj_t *row, bool active) {
@@ -355,8 +385,8 @@ static void audio_lyric_row_style(lv_obj_t *row, bool active) {
     return;
   lv_obj_set_style_text_color(
       row, active ? ui_theme_color_accent() : ui_theme_color_text_dim(), 0);
-  lv_obj_set_style_bg_color(row, ui_theme_color_focus_bg(), 0);
-  lv_obj_set_style_bg_opa(row, active ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+  lv_obj_set_style_bg_color(row, ui_theme_color_accent(), 0);
+  lv_obj_set_style_bg_opa(row, active ? LV_OPA_20 : LV_OPA_TRANSP, 0);
 }
 
 typedef struct {
@@ -380,8 +410,15 @@ static int audio_lyric_measure_h(audio_ui_t *ui, const char *text) {
     max_w = 280;
   lv_point_t sz = {0};
   lv_text_get_size(&sz, text, font, 0, 0, max_w, LV_TEXT_FLAG_BREAK_ALL);
-  return (sz.y > lv_font_get_line_height(font)) ? (2 * AUDIO_UI_LYRIC_ROW_H)
-                                                 : AUDIO_UI_LYRIC_ROW_H;
+  lv_coord_t line_h = lv_font_get_line_height(font);
+  if (line_h <= 0)
+    line_h = AUDIO_UI_LYRIC_ROW_H;
+  int lines = (sz.y + line_h - 1) / line_h;
+  if (lines < 1)
+    lines = 1;
+  if (lines > 3)
+    lines = 3;
+  return lines * AUDIO_UI_LYRIC_ROW_H;
 }
 
 /* Build the target row placements for the current lyric group.
@@ -803,17 +840,26 @@ void audio_ui_update(audio_ui_t *ui, bool force, const audio_ui_snap_t *snap) {
     }
   }
 
-  /* status: Playing / Paused / Stopped */
-  if (snap->paused != ui->last_paused ||
+  /* status: bottom icon only; top chrome bar shows the state text */
+  if (!ui->last_status_valid || snap->paused != ui->last_paused ||
       snap->playing != ui->last_playing) {
-    if (snap->paused)
-      lv_label_set_text(ui->status_label, LV_SYMBOL_PAUSE " Paused");
-    else if (snap->playing)
-      lv_label_set_text(ui->status_label, LV_SYMBOL_PLAY " Playing");
-    else
-      lv_label_set_text(ui->status_label, LV_SYMBOL_STOP " Stopped");
+    const char *icon;
+    const char *state;
+    if (snap->paused) {
+      icon = LV_SYMBOL_PAUSE;
+      state = "Paused";
+    } else if (snap->playing) {
+      icon = LV_SYMBOL_PLAY;
+      state = "Playing";
+    } else {
+      icon = LV_SYMBOL_STOP;
+      state = "Stopped";
+    }
+    lv_label_set_text(ui->status_label, icon);
+    ui_chrome_set_title(&ui->chrome, state);
     ui->last_paused  = snap->paused;
     ui->last_playing = snap->playing;
+    ui->last_status_valid = true;
   }
 
   /* tech label (codec, sample rate, bitrate…) — dedup by string */
@@ -848,7 +894,7 @@ void audio_ui_close(audio_ui_t *ui) {
   audio_ui_clear_cover(ui);
   ui->cover_box        = NULL;
   ui->cover_img        = NULL;
-  ui->cover_placeholder = NULL;
+  ui->meta_col         = NULL;
   lv_anim_delete(ui, audio_lyric_anim_cb);
   ui->lyric_anim_running = false;
   ui->lyric_anim_mask    = 0;
@@ -866,7 +912,6 @@ void audio_ui_close(audio_ui_t *ui) {
 void audio_ui_set_title(audio_ui_t *ui, const char *text) {
   if (!ui || !text)
     return;
-  ui_chrome_set_title(&ui->chrome, text);
   audio_ui_label_set(ui->tag_title_label, text);
 }
 

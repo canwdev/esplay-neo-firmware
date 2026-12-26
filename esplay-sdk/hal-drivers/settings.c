@@ -50,12 +50,14 @@ static esp_timer_handle_t s_commit_timer;
 
 static KeyType settings_types[SettingMax] = {
     TypeInt, TypeInt, TypeInt, TypeStr, TypeInt, TypeInt,
-    TypeInt, TypeInt, TypeInt, TypeInt, TypeStr, TypeInt};
+    TypeInt, TypeInt, TypeInt, TypeInt, TypeStr, TypeInt,
+    TypeInt};
 
 static const char *settings_keys[SettingMax] = {
     "volume",      "backlight", "playmode", "rom_name",
     "scale",       "wifi",      "scale_alg","ui_theme",
-    "bl_timeout",  "music_arm", "music_path", "eq_preset"};
+    "bl_timeout",  "music_arm", "music_path", "eq_preset",
+    "music_meta"};
 
 /**********************
  * GLOBAL FUNCTIONS

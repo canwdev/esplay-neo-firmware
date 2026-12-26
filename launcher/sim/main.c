@@ -4,6 +4,7 @@
 #include "hal_storage.h"
 #include "input_bridge.h"
 #include "preview_audio.h"
+#include "preview_image_decode.h"
 #include "platform_log.h"
 #include "platform_time.h"
 #include "ui_app.h"
@@ -101,6 +102,7 @@ int main(int argc, char **argv) {
   lv_display_set_flush_cb(disp, lvgl_flush_cb);
   lv_display_set_default(disp);
   ui_font_apply_display(disp);
+  image_decode_init();
 
   lv_indev_t *indev = lv_indev_create();
   lv_indev_set_type(indev, LV_INDEV_TYPE_KEYPAD);

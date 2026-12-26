@@ -16,6 +16,7 @@
 #include "input_repeat.h"
 #include "platform_log.h"
 #include "platform_mem.h"
+#include "platform_thread.h"
 #include "platform_time.h"
 #include "ui_home.h"
 #include "ui_settings.h"
@@ -67,6 +68,28 @@ static bool s_last_lrc_flag;
 static char s_tech_buf[128];
 static image_document_t s_cover;
 static bool s_cover_ready;
+
+#define AUDIO_META_TASK_STACK 16384
+#define AUDIO_META_TASK_PRIO  1
+
+typedef struct {
+  uint32_t generation;
+  audio_tag_cache_t tag_cache;
+  char lyrics[LRC_RAW_MAX];
+  image_document_t cover;
+  bool has_cover;
+} audio_meta_result_t;
+
+static void *s_meta_mutex;
+static bool s_meta_worker_started;
+static uint32_t s_meta_generation;
+static char s_meta_request_path[AUDIO_PATH_MAX];
+static uint32_t s_meta_request_gen;
+static bool s_meta_request_valid;
+static audio_meta_result_t *s_meta_pending;
+static bool s_meta_pending_valid;
+static bool s_meta_track_valid;
+static bool s_meta_track_enabled;
 
 static const char *preview_audio_current_path(void);
 static void preview_audio_reset_session_state(void);
@@ -228,6 +251,240 @@ static void preview_audio_release_cover(void) {
   s_cover_ready = false;
 }
 
+/* ------------------------------------------------------------------ metadata worker */
+
+static void *preview_audio_meta_mutex(void) {
+  if (!s_meta_mutex)
+    s_meta_mutex = platform_mutex_create();
+  return s_meta_mutex;
+}
+
+static void preview_audio_meta_result_free(audio_meta_result_t *res) {
+  if (!res)
+    return;
+  image_document_release(&res->cover);
+  platform_free(res);
+}
+
+static void preview_audio_meta_clear_pending_locked(void) {
+  if (s_meta_pending) {
+    preview_audio_meta_result_free(s_meta_pending);
+    s_meta_pending = NULL;
+  }
+  s_meta_pending_valid = false;
+}
+
+static audio_meta_result_t *preview_audio_meta_parse(const char *path) {
+  audio_meta_result_t *res =
+      (audio_meta_result_t *)platform_malloc_prefer_psram(sizeof(*res));
+  if (!res)
+    return NULL;
+  memset(res, 0, sizeof(*res));
+
+  const char *base = strrchr(path, '/');
+  base = base ? base + 1 : path;
+
+  mp3_tags_t *tags = NULL;
+  bool has_tags = false;
+  if (fm_is_mp3_filename(base)) {
+    tags = (mp3_tags_t *)platform_malloc_prefer_psram(sizeof(*tags));
+    if (tags)
+      has_tags = mp3_read_tags(path, tags);
+  }
+
+  audio_tag_cache_t cache;
+  audio_tag_cache_init(&cache);
+  audio_tag_cache_from_id3(&cache, base, has_tags ? tags : NULL);
+  res->tag_cache = cache;
+
+  if (has_tags && tags && tags->lyrics[0]) {
+    strlcpy(res->lyrics, tags->lyrics, sizeof(res->lyrics));
+  }
+
+  res->has_cover =
+      preview_audio_load_cover(path, has_tags ? tags : NULL, &res->cover);
+
+  if (tags) {
+    mp3_tags_release(tags);
+    platform_free(tags);
+  }
+  return res;
+}
+
+static void preview_audio_meta_worker(void *arg) {
+  (void)arg;
+  for (;;) {
+    char path[AUDIO_PATH_MAX];
+    uint32_t gen = 0;
+    bool have_request = false;
+
+    void *mutex = preview_audio_meta_mutex();
+    platform_mutex_lock(mutex);
+    if (s_meta_request_valid) {
+      strlcpy(path, s_meta_request_path, sizeof(path));
+      gen = s_meta_request_gen;
+      s_meta_request_valid = false;
+      have_request = true;
+    }
+    platform_mutex_unlock(mutex);
+
+    if (!have_request) {
+      platform_sleep_ms(20);
+      continue;
+    }
+
+    /* Give the audio task a moment to open the file and start playback
+     * before the worker starts reading ID3 data / decoding cover art. */
+    platform_sleep_ms(60);
+    bool still_current = false;
+    platform_mutex_lock(mutex);
+    still_current = (gen == s_meta_generation);
+    platform_mutex_unlock(mutex);
+    if (!still_current)
+      continue;
+
+    audio_meta_result_t *res = preview_audio_meta_parse(path);
+    if (!res)
+      continue;
+    res->generation = gen;
+
+    bool published = false;
+    platform_mutex_lock(mutex);
+    if (gen == s_meta_generation) {
+      preview_audio_meta_clear_pending_locked();
+      s_meta_pending = res;
+      s_meta_pending_valid = true;
+      published = true;
+    }
+    platform_mutex_unlock(mutex);
+
+    if (!published)
+      preview_audio_meta_result_free(res);
+  }
+}
+
+static void preview_audio_meta_ensure_worker(void) {
+  if (s_meta_worker_started)
+    return;
+  if (!preview_audio_meta_mutex()) {
+    PREVIEW_AUDIO_LOGW("metadata mutex alloc failed");
+    return;
+  }
+  if (platform_thread_start("audio_meta", preview_audio_meta_worker, NULL,
+                            AUDIO_META_TASK_STACK, AUDIO_META_TASK_PRIO)) {
+    s_meta_worker_started = true;
+  } else {
+    PREVIEW_AUDIO_LOGW("metadata worker start failed");
+  }
+}
+
+static void preview_audio_meta_cancel(void) {
+  void *mutex = preview_audio_meta_mutex();
+  platform_mutex_lock(mutex);
+  s_meta_generation++;
+  s_meta_request_valid = false;
+  preview_audio_meta_clear_pending_locked();
+  platform_mutex_unlock(mutex);
+}
+
+static void preview_audio_meta_request(const char *path) {
+  if (!path || path[0] == '\0') {
+    preview_audio_meta_cancel();
+    return;
+  }
+  void *mutex = preview_audio_meta_mutex();
+  platform_mutex_lock(mutex);
+  s_meta_generation++;
+  uint32_t gen = s_meta_generation;
+  s_meta_request_valid = false;
+  preview_audio_meta_clear_pending_locked();
+  strlcpy(s_meta_request_path, path, sizeof(s_meta_request_path));
+  s_meta_request_gen = gen;
+  s_meta_request_valid = true;
+  platform_mutex_unlock(mutex);
+  preview_audio_meta_ensure_worker();
+}
+
+static void preview_audio_meta_set_fallback(const char *path) {
+  const char *base = path ? fm_base_name(path) : "";
+  audio_tag_cache_init(&s_tag_cache);
+  audio_tag_cache_from_id3(&s_tag_cache, base, NULL);
+  preview_audio_lrc_parse(NULL);
+  preview_audio_lrc_seek_reset();
+  if (s_ui.tag_title_label && lv_obj_is_valid(s_ui.tag_title_label))
+    lv_label_set_text(s_ui.tag_title_label, s_tag_cache.title);
+  if (s_ui.tag_artist_label && lv_obj_is_valid(s_ui.tag_artist_label))
+    lv_label_set_text(s_ui.tag_artist_label, "");
+  preview_audio_release_cover();
+}
+
+static void preview_audio_meta_consume_result(void) {
+  audio_meta_result_t *res = NULL;
+  void *mutex = preview_audio_meta_mutex();
+  platform_mutex_lock(mutex);
+  if (s_meta_pending_valid && s_meta_pending) {
+    if (s_meta_pending->generation == s_meta_generation)
+      res = s_meta_pending;
+    else
+      preview_audio_meta_result_free(s_meta_pending);
+    s_meta_pending = NULL;
+    s_meta_pending_valid = false;
+  }
+  platform_mutex_unlock(mutex);
+
+  if (!res)
+    return;
+  if (!ui_settings_music_metadata_enabled()) {
+    preview_audio_meta_result_free(res);
+    return;
+  }
+
+  s_tag_cache = res->tag_cache;
+  if (s_ui.tag_title_label && lv_obj_is_valid(s_ui.tag_title_label))
+    lv_label_set_text(s_ui.tag_title_label, s_tag_cache.title);
+  if (s_ui.tag_artist_label && lv_obj_is_valid(s_ui.tag_artist_label))
+    lv_label_set_text(s_ui.tag_artist_label, s_tag_cache.artist);
+
+  preview_audio_lrc_parse(res->lyrics[0] ? res->lyrics : NULL);
+  preview_audio_lrc_seek_reset();
+
+  if (res->has_cover && res->cover.pixels) {
+    if (s_active)
+      audio_ui_set_cover(&s_ui, res->cover.pixels, res->cover.width,
+                         res->cover.height);
+    image_document_release(&s_cover);
+    memset(&s_cover, 0, sizeof(s_cover));
+    s_cover = res->cover;
+    memset(&res->cover, 0, sizeof(res->cover));
+    s_cover_ready = true;
+  } else {
+    preview_audio_release_cover();
+  }
+
+  s_last_ti_valid = false;
+  if (s_active)
+    preview_audio_update_ui(true);
+  preview_audio_meta_result_free(res);
+}
+
+static void preview_audio_meta_apply_setting(void) {
+  if (!s_meta_track_valid)
+    return;
+  bool enabled = ui_settings_music_metadata_enabled();
+  if (enabled == s_meta_track_enabled)
+    return;
+  s_meta_track_enabled = enabled;
+
+  s_last_ti_valid = false;
+  preview_audio_meta_set_fallback(s_current_path);
+  if (enabled)
+    preview_audio_meta_request(s_current_path);
+  else
+    preview_audio_meta_cancel();
+  if (s_active)
+    preview_audio_update_ui(true);
+}
+
 /* ------------------------------------------------------------------ can_open */
 
 static bool preview_audio_can_open(const char *path) {
@@ -387,60 +644,28 @@ static void preview_audio_start_track(const char *path) {
   strlcpy(s_current_path, path, sizeof(s_current_path));
   s_track_confirmed_playing = false;
 
-  /* ---- Read ID3 tags before starting audio (avoids file access race) ---- */
-  const char *bn = fm_base_name(path);
-  mp3_tags_t *tags = NULL;
-  bool has_tags = false;
-  if (fm_is_mp3_filename(bn)) {
-    tags = (mp3_tags_t *)platform_malloc(sizeof(mp3_tags_t));
-    if (tags)
-      has_tags = mp3_read_tags(path, tags);
-  }
-
-  image_document_t new_cover;
-  memset(&new_cover, 0, sizeof(new_cover));
-  bool have_new_cover =
-      preview_audio_load_cover(path, tags, &new_cover);
-
+  /* Start audio first; metadata parsing and cover decoding happen on a
+   * background worker so track switches never delay or interrupt playback. */
   preview_audio_ensure_session_timer();
   preview_audio_persist_state(true);
   audio_play_file_async(path);
 
-  audio_ui_set_title(&s_ui, bn);
+  bool meta_enabled = ui_settings_music_metadata_enabled();
+  s_meta_track_valid = true;
+  s_meta_track_enabled = meta_enabled;
 
-  /* cache ID3 tags so restore-foreground can repopulate labels */
-  audio_tag_cache_from_id3(&s_tag_cache, bn, has_tags ? tags : NULL);
-
-  /* update card labels from tag cache */
-  if (s_ui.tag_title_label && lv_obj_is_valid(s_ui.tag_title_label))
-    lv_label_set_text(s_ui.tag_title_label, s_tag_cache.title);
-  if (s_ui.tag_artist_label && lv_obj_is_valid(s_ui.tag_artist_label))
-    lv_label_set_text(s_ui.tag_artist_label, s_tag_cache.artist);
-
-  /* parse built-in LRC lyrics */
-  preview_audio_lrc_parse(has_tags && tags && tags->lyrics[0] ? tags->lyrics
-                                                              : NULL);
-  if (tags) {
-    mp3_tags_release(tags);
-    platform_free(tags);
-  }
+  audio_ui_set_title(&s_ui, fm_base_name(path));
+  preview_audio_meta_set_fallback(path);
+  preview_audio_lrc_parse(NULL);
+  preview_audio_lrc_seek_reset();
 
   s_last_ti_valid = false;
   audio_ui_reset_track(&s_ui);
 
-  if (have_new_cover)
-    audio_ui_set_cover(&s_ui, new_cover.pixels, new_cover.width,
-                       new_cover.height);
+  if (meta_enabled)
+    preview_audio_meta_request(path);
   else
-    audio_ui_clear_cover(&s_ui);
-  image_document_release(&s_cover);
-  if (have_new_cover) {
-    s_cover = new_cover;
-    s_cover_ready = true;
-  } else {
-    memset(&s_cover, 0, sizeof(s_cover));
-    s_cover_ready = false;
-  }
+    preview_audio_meta_cancel();
 
   preview_audio_update_ui(true);
 }
@@ -520,6 +745,9 @@ static bool preview_audio_open(const char *path, preview_open_args_t *args) {
 }
 
 static void preview_audio_reset_session_state(void) {
+  preview_audio_meta_cancel();
+  s_meta_track_valid = false;
+  s_meta_track_enabled = false;
   audio_playlist_free(&s_pl);
   audio_ui_close(&s_ui);
   preview_audio_release_cover();
@@ -655,6 +883,9 @@ static void preview_audio_session_tick(bool force_ui) {
   if (!s_session_active)
     return;
 
+  preview_audio_meta_apply_setting();
+  preview_audio_meta_consume_result();
+
   bool playing = audio_is_playing();
   bool paused  = audio_is_paused();
 
@@ -764,8 +995,6 @@ bool preview_audio_restore_foreground(lv_obj_t *screen, lv_group_t *input_group)
   else
     audio_ui_clear_cover(&s_ui);
   s_active = true;
-  /* Chrome title always shows the file name (not the ID3 tag title). */
-  ui_chrome_set_title(&s_ui.chrome, fm_base_name(s_current_path));
   preview_audio_reset_adjust_repeats();
   preview_audio_lrc_seek_reset();
   preview_set_active(&preview_audio_app);
