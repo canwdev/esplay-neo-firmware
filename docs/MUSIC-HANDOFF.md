@@ -58,7 +58,15 @@
 - 封面像素和结果结构优先从 PSRAM 分配。
 - 大 APIC 读取在 `id3.c` 中按 8KB 分块，并在块间 `taskYIELD()`，避免长时间占用 SD/FatFS 锁影响音频读取。
 
-### 3.3 元数据解析开关
+### 3.3 真熄屏延迟加载
+
+- 当背光处于真熄屏（`ui_backlight_is_off()`）时，切歌/自动下一首只播放音频并使用文件名 fallback，不提交元数据解析请求；worker 在解析前也会检查熄屏状态并退回待处理，不读取 ID3/APIC 或解码封面。
+- 进入真熄屏时会取消尚未完成的元数据请求并清空待应用结果；已经加载完成的标签/封面保留，不重复解析。
+- 亮屏后由 `preview_audio_session_tick()` 检测并仅为当前曲目补发一次元数据请求；快速切歌仍通过 generation 丢弃旧结果。
+- 半熄屏（插电半亮/预熄屏）不视为真熄屏，仍可正常加载元数据。
+- 回归：`python docs/verify_power.py` 在模拟器中验证“熄屏自动切歌 deferred → 亮屏后 request”。
+
+### 3.4 元数据解析开关
 
 - 新增设置项 `SettingMusicMetadata`（NVS 键 `music_meta`，默认开启）。
 - 设置页行标题：**Music Metadata**，值显示 `Music Metadata: On` / `Music Metadata: Off`。
@@ -106,6 +114,7 @@
 
 - 模拟器构建通过。
 - `python docs/verify_sim.py`：PASS。
+- `python docs/verify_power.py`：PASS（真熄屏延迟加载元数据、未插电满电标志不误唤醒、插电保持半熄屏）。
 - 模拟器验证大 PNG 封面歌曲：音频先起播，后台成功输出 `embedded png streamed 1280x1280 -> 160x160`。
 - 模拟器验证关闭 `Music Metadata` 后打开同一歌曲：音频正常启动，且不触发封面解码日志。
 - ESP32 固件构建通过（最新 C 代码已编译，按要求未烧录）。

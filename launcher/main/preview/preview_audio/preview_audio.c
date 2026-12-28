@@ -90,6 +90,8 @@ static audio_meta_result_t *s_meta_pending;
 static bool s_meta_pending_valid;
 static bool s_meta_track_valid;
 static bool s_meta_track_enabled;
+static bool s_meta_track_loaded;
+static bool s_meta_track_requested;
 
 static const char *preview_audio_current_path(void);
 static void preview_audio_reset_session_state(void);
@@ -343,6 +345,21 @@ static void preview_audio_meta_worker(void *arg) {
     if (!still_current)
       continue;
 
+    /* True screen-off mode defers metadata/cover loading until the display
+     * is lit again. Re-queue the request so a wake racing with the main loop
+     * still picks it up, while a screen-off cancel invalidates the generation. */
+    if (ui_backlight_is_off()) {
+      platform_mutex_lock(mutex);
+      if (gen == s_meta_generation && gen == s_meta_request_gen &&
+          !s_meta_request_valid) {
+        strlcpy(s_meta_request_path, path, sizeof(s_meta_request_path));
+        s_meta_request_valid = true;
+      }
+      platform_mutex_unlock(mutex);
+      platform_sleep_ms(20);
+      continue;
+    }
+
     audio_meta_result_t *res = preview_audio_meta_parse(path);
     if (!res)
       continue;
@@ -405,6 +422,37 @@ static void preview_audio_meta_request(const char *path) {
   preview_audio_meta_ensure_worker();
 }
 
+static void preview_audio_meta_maybe_request(void) {
+  if (!s_meta_track_valid || !s_meta_track_enabled)
+    return;
+  if (!ui_settings_music_metadata_enabled())
+    return;
+  if (s_meta_track_loaded || s_meta_track_requested)
+    return;
+  if (ui_backlight_is_off()) {
+    PREVIEW_AUDIO_LOGI("metadata deferred (screen off): %s", s_current_path);
+    return;
+  }
+  s_meta_track_requested = true;
+  PREVIEW_AUDIO_LOGI("metadata request: %s", s_current_path);
+  preview_audio_meta_request(s_current_path);
+}
+
+static void preview_audio_meta_screen_gate(void) {
+  if (!s_meta_track_valid)
+    return;
+  if (ui_backlight_is_off()) {
+    if (s_meta_track_requested) {
+      preview_audio_meta_cancel();
+      s_meta_track_requested = false;
+      PREVIEW_AUDIO_LOGI("metadata deferred (screen off): %s", s_current_path);
+    }
+    return;
+  }
+  if (s_meta_track_enabled)
+    preview_audio_meta_maybe_request();
+}
+
 static void preview_audio_meta_set_fallback(const char *path) {
   const char *base = path ? fm_base_name(path) : "";
   audio_tag_cache_init(&s_tag_cache);
@@ -434,8 +482,9 @@ static void preview_audio_meta_consume_result(void) {
 
   if (!res)
     return;
-  if (!ui_settings_music_metadata_enabled()) {
+  if (!ui_settings_music_metadata_enabled() || ui_backlight_is_off()) {
     preview_audio_meta_result_free(res);
+    s_meta_track_requested = false;
     return;
   }
 
@@ -462,6 +511,8 @@ static void preview_audio_meta_consume_result(void) {
   }
 
   s_last_ti_valid = false;
+  s_meta_track_loaded = true;
+  s_meta_track_requested = false;
   if (s_active)
     preview_audio_update_ui(true);
   preview_audio_meta_result_free(res);
@@ -476,11 +527,13 @@ static void preview_audio_meta_apply_setting(void) {
   s_meta_track_enabled = enabled;
 
   s_last_ti_valid = false;
+  s_meta_track_loaded = false;
+  s_meta_track_requested = false;
+  if (!enabled)
+    preview_audio_meta_cancel();
   preview_audio_meta_set_fallback(s_current_path);
   if (enabled)
-    preview_audio_meta_request(s_current_path);
-  else
-    preview_audio_meta_cancel();
+    preview_audio_meta_maybe_request();
   if (s_active)
     preview_audio_update_ui(true);
 }
@@ -655,6 +708,8 @@ static void preview_audio_start_track(const char *path) {
   bool meta_enabled = ui_settings_music_metadata_enabled();
   s_meta_track_valid = true;
   s_meta_track_enabled = meta_enabled;
+  s_meta_track_loaded = false;
+  s_meta_track_requested = false;
 
   audio_ui_set_title(&s_ui, fm_base_name(path));
   preview_audio_meta_set_fallback(path);
@@ -665,7 +720,7 @@ static void preview_audio_start_track(const char *path) {
   audio_ui_reset_track(&s_ui);
 
   if (meta_enabled)
-    preview_audio_meta_request(path);
+    preview_audio_meta_maybe_request();
   else
     preview_audio_meta_cancel();
 
@@ -750,6 +805,8 @@ static void preview_audio_reset_session_state(void) {
   preview_audio_meta_cancel();
   s_meta_track_valid = false;
   s_meta_track_enabled = false;
+  s_meta_track_loaded = false;
+  s_meta_track_requested = false;
   audio_playlist_free(&s_pl);
   audio_ui_close(&s_ui);
   preview_audio_release_cover();
@@ -886,6 +943,7 @@ static void preview_audio_session_tick(bool force_ui) {
     return;
 
   preview_audio_meta_apply_setting();
+  preview_audio_meta_screen_gate();
   preview_audio_meta_consume_result();
 
   bool playing = audio_is_playing();

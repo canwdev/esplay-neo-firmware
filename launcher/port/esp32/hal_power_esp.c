@@ -17,5 +17,6 @@ bool hal_power_read_battery(hal_battery_t *out) {
   out->percentage = s.percentage;
   out->charging = (s.state == CHARGING) ? 1 : 0;
   out->full = (s.state == FULL_CHARGED) ? 1 : 0;
+  out->plugged = s.usb_present ? 1 : 0;
   return true;
 }

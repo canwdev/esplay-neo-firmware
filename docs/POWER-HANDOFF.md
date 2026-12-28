@@ -7,7 +7,7 @@
 | 功能 | 引脚/接口 | 方向 | 说明 |
 |---|---|---|---|
 | 状态 LED | `LED1 = GPIO13` | 输出 | 固件控制的板载状态灯，不是充电 IC 的 CHRG 灯 |
-| USB 插入检测 | `USB_PLUG_PIN = GPIO32` | 输入，上拉，低有效 | 低电平表示 USB 已接入 |
+| USB 插入检测 | `USB_PLUG_PIN = GPIO32` | 输入，上拉，高有效（代码/实测） | 高电平表示 USB 已接入；未插电时外部电路拉低 |
 | 充电状态检测 | `CHRG_STATE_PIN = GPIO33` | 输入，上拉，低有效 | 充电中为低，停止/充满为高 |
 | 电池电压采样 | `ADC_PIN = ADC1_CHANNEL_3`（GPIO39） | 模拟输入 | 100k/100k 分压，软件乘 2.0 |
 | 板载 FULL/CHRG 指示灯 | 充电 IC 状态输出 | 硬件直驱 | 由充电 IC 控制，ESP32 只能通过 GPIO33 读取 CHRG 状态，不能直接控制灯 |
@@ -18,6 +18,7 @@
   - USB 不在位：`NO_CHRG`
   - USB 在位且 CHRG 为低：`CHARGING`
   - USB 在位且 CHRG 为高：`FULL_CHARGED`
+- 实测接 USB 串口时 `power: charger usb=1 chrg=1`，确认 GPIO32 为高电平表示 USB 在位。
 - CHRG 是充电 IC 的开漏状态节点，**不要把 GPIO33 改成输出高电平强行关灯**，否则可能与充电 IC 争抢电平，损坏引脚/充电 IC，并导致状态检测失效。
 
 ## 2. 充电灯异常的根因
@@ -55,6 +56,10 @@
   - 连续 2 次读到 `FULL_CHARGED` 后锁存为满电。
   - 锁存后忽略 `FULL_CHARGED` / `CHARGING` 回跳，直到检测到 USB 拔出（状态回到 `NO_CHRG`）。
   - 滤波后的状态供 `battery_level_read()`、状态灯和低电判断统一使用。
+- 将 USB 在位与充电/满电状态解耦：
+  - 新增独立的 `s_usb_present` 防抖（上电默认 false，需要连续 2 次采样确认），在 USB 稳定在位后才根据 CHRG 推导 `CHARGING` / `FULL_CHARGED`。
+  - `battery_state` 增加 `usb_present` 字段，供 HAL 输出 `hal_battery_t.plugged`。
+  - 充电状态变化时输出 `charger usb=.. chrg=.. stable_usb=.. raw=.. final=..` 日志，便于真机核对引脚极性与状态跳变。
 - 保留低电告警滞回：未插电时 `percentage <= 2` 触发，回到 `>= 5` 解除。
 - 状态灯 GPIO13 优先级：
   1. SD/系统活动：4Hz 闪烁
@@ -68,13 +73,20 @@
 ### HAL 与 UI
 
 - `launcher/hal/hal_power.h`
-  - `hal_battery_t` 增加 `full` 字段。
-  - `charging` 只表示正在充电；充满单独由 `full` 表示。
+  - `hal_battery_t` 增加 `full` 与 `plugged` 字段。
+  - `charging` 只表示正在充电；充满单独由 `full` 表示；`plugged` 只表示 USB 在位（已防抖）。
 - `launcher/port/esp32/hal_power_esp.c`
   - `CHARGING` → `charging = 1`
   - `FULL_CHARGED` → `full = 1`
+  - `usb_present` → `plugged = 1`
 - `launcher/port/sim/hal_power_stub.c`
-  - 同步初始化 `full = 0`。
+  - 同步初始化 `full = 0`、`plugged = 0`，并支持 `LAUNCHER_SIM_BATTERY_*` 环境变量用于低功耗自动回归。
+- `launcher/main/ui_backlight.c`
+  - 插电判断只用 `bat.plugged`，不再把 `charging || full` 当成插电，避免满电锁存或 CHRG 抖动在熄屏后点亮屏幕。
+  - 真熄屏状态下仅在防抖后的“未插电 → 插电”边沿唤醒一次，不做每秒电平轮询唤醒。
+  - `ui_backlight_refresh_timeout()` 只刷新已亮屏幕的超时，不再把熄屏/半熄屏直接切回亮屏。
+- `launcher/main/input_bridge.c`
+  - 熄屏/半熄屏唤醒要求同一按键在两次轮询中保持按下（暗屏轮询约 100ms），过滤短时 GPIO/I2C 干扰；唤醒后仍吞掉首次按键。
 - `launcher/main/ui_chrome.c`
   - 充电中显示充电符号；充满时显示满电图标。
 - `launcher/main/ui_settings.c`
@@ -82,10 +94,16 @@
 
 ### 验证
 
-- ESP-IDF 固件构建通过：`idf.py -C launcher build`
-- 电脑模拟器构建通过：`launcher_sim.exe`
-- 已通过 `idf.py -C launcher -p COM6 app-flash` 烧录到设备。
-- 烧录后设备设置页可显示 `Fully charged`、电压和百分比；实测到上述屏幕亮/灭与 CHRG 灯行为。
+- ESP-IDF 固件构建通过：`idf.py -C launcher build`。
+- 电脑模拟器构建通过：`launcher_sim.exe`。
+- `python docs/verify_sim.py`：PASS。
+- `python docs/verify_power.py`：PASS，覆盖：
+  - 真熄屏自动切歌不加载音乐元数据，亮屏后再加载；
+  - 未插电但存在满电/充电标志时，熄屏后不再误唤醒；
+  - USB 在位时保持插电半熄屏。
+- 已通过 `idf.py -C launcher -p COM6 app-flash` 烧录到设备，并用 `python docs/verify_device.py --port COM6` 连续复位启动验证通过。
+- 真机串口日志确认接 USB 时 `charger usb=1 chrg=1`，`stable_usb` 防抖后进入 `final=1`（充满），插电时进入半熄屏。
+- 未插电长时间熄屏观察仍需实机断电/拔线复测（无法在 USB 串口供电时同时验证）。
 
 ## 4. 已知限制与后续可选项
 

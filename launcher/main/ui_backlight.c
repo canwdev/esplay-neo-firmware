@@ -26,6 +26,7 @@ static uint8_t s_restore_brightness = 70;
 static int32_t s_timeout_ms = BACKLIGHT_TIMEOUT_DEFAULT;
 static bool s_keep_on_charging = true;
 static bool s_plugged_cached = false;
+static bool s_last_plugged = false;
 static uint32_t s_plugged_check_ms = 0;
 
 static uint8_t backlight_dim_pct(void) {
@@ -109,13 +110,10 @@ bool ui_backlight_is_off(void) {
 }
 
 void ui_backlight_refresh_timeout(void) {
-  if (s_state != BACKLIGHT_STATE_ON) {
-    s_state = BACKLIGHT_STATE_ON;
-    hal_display_set_brightness(s_restore_brightness);
-    platform_log(PLATFORM_LOG_INFO, TAG, "Backlight restored (%d%%)",
-                 (int)s_restore_brightness);
-  }
-  s_last_activity_ms = lv_tick_get();
+  /* Only refresh an already-lit screen. Waking from OFF/semi-off must go
+   * through the explicit wake path so noisy input cannot light the panel. */
+  if (s_state == BACKLIGHT_STATE_ON)
+    s_last_activity_ms = lv_tick_get();
 }
 
 static bool backlight_plugged(void) {
@@ -124,8 +122,7 @@ static bool backlight_plugged(void) {
       (uint32_t)(now - s_plugged_check_ms) >= 1000u) {
     s_plugged_check_ms = now ? now : 1;
     hal_battery_t bat = {0};
-    s_plugged_cached = hal_power_read_battery(&bat) &&
-                       (bat.charging || bat.full);
+    s_plugged_cached = hal_power_read_battery(&bat) && bat.plugged;
   }
   return s_plugged_cached;
 }
@@ -178,17 +175,26 @@ static void backlight_process_pre_off(void) {
 }
 
 void ui_backlight_process(void) {
+  bool plugged = backlight_plugged();
+  bool plugged_edge = plugged && !s_last_plugged;
+
   if (s_state == BACKLIGHT_STATE_OFF) {
-    if (s_keep_on_charging && backlight_plugged())
+    /* Only a stable unplug -> plug transition wakes a dark screen. A stale
+     * or noisy charger-full flag must not keep lighting the panel. */
+    s_last_plugged = plugged;
+    if (s_keep_on_charging && plugged_edge)
       ui_backlight_set_on(true);
     return;
   }
 
   if (s_state == BACKLIGHT_STATE_SEMI_OFF_PLUGGED) {
-    if (!(s_keep_on_charging && backlight_plugged()))
+    s_last_plugged = plugged;
+    if (!(s_keep_on_charging && plugged))
       ui_backlight_set_on(false);
     return;
   }
+
+  s_last_plugged = plugged;
 
   if (s_state == BACKLIGHT_STATE_SEMI_OFF_PRE_OFF) {
     backlight_process_pre_off();
@@ -199,7 +205,7 @@ void ui_backlight_process(void) {
     return;
 
   if (lv_tick_elaps(s_last_activity_ms) > (uint32_t)s_timeout_ms) {
-    if (s_keep_on_charging && backlight_plugged())
+    if (s_keep_on_charging && plugged)
       backlight_enter_dim_plugged();
     else
       backlight_enter_pre_off();

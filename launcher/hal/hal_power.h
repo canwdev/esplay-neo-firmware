@@ -7,6 +7,7 @@ typedef struct {
   int percentage;
   int charging; /* 1 while actively charging */
   int full;     /* 1 when charger reports charge complete */
+  int plugged;  /* 1 when USB power is present (debounced) */
 } hal_battery_t;
 
 void hal_power_init(void);

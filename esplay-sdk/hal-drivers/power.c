@@ -39,6 +39,15 @@ static int s_charge_candidate_count = 0;
 static int s_full_streak = 0;
 static bool s_charge_status_valid = false;
 static bool s_full_latched = false;
+/* Debounced USB VBUS presence, independent of charger state. */
+static volatile bool s_usb_present = false;
+static bool s_usb_candidate = false;
+static int s_usb_candidate_count = 0;
+static bool s_usb_present_valid = false;
+static charging_state s_logged_raw = NO_CHRG;
+static charging_state s_logged_final = NO_CHRG;
+static bool s_logged_usb = false;
+static bool s_logged_valid = false;
 
 /* Activity/BUSY indication (e.g. SD card transactions). */
 static volatile bool s_activity_seen = false;
@@ -97,9 +106,13 @@ void esplay_system_init() {
 
 void system_led_set(int state) { gpio_set_level(LED1, state); }
 
+static bool usb_present_raw(void) {
+  // Keep the board's existing polarity: high means USB/VBUS is present.
+  return gpio_get_level(USB_PLUG_PIN) != 0;
+}
+
 charging_state getChargeStatus() {
-  // Active low logic usually applies to hardware status pins
-  if (!gpio_get_level(USB_PLUG_PIN))
+  if (!usb_present_raw())
     return NO_CHRG;
 
   if (!gpio_get_level(CHRG_STATE_PIN))
@@ -109,7 +122,33 @@ charging_state getChargeStatus() {
 }
 
 static void battery_update_charge_status(void) {
-  charging_state raw = getChargeStatus();
+  bool raw_usb = usb_present_raw();
+  bool raw_chrg_low = gpio_get_level(CHRG_STATE_PIN) == 0;
+
+  if (!s_usb_present_valid) {
+    s_usb_present = false;
+    s_usb_candidate = raw_usb;
+    s_usb_candidate_count = raw_usb ? 1 : 0;
+    s_usb_present_valid = true;
+  } else if (raw_usb == s_usb_present) {
+    s_usb_candidate = raw_usb;
+    s_usb_candidate_count = 0;
+  } else if (raw_usb == s_usb_candidate) {
+    if (++s_usb_candidate_count >= 2) {
+      s_usb_present = raw_usb;
+      s_usb_candidate_count = 0;
+    }
+  } else {
+    s_usb_candidate = raw_usb;
+    s_usb_candidate_count = 1;
+  }
+
+  charging_state raw;
+  if (!s_usb_present)
+    raw = NO_CHRG;
+  else
+    raw = raw_chrg_low ? CHARGING : FULL_CHARGED;
+
   charging_state next = s_charge_status;
 
   if (raw == FULL_CHARGED)
@@ -147,6 +186,18 @@ static void battery_update_charge_status(void) {
   }
 
   s_charge_status = next;
+
+  if (!s_logged_valid || raw != s_logged_raw ||
+      s_usb_present != s_logged_usb ||
+      s_charge_status != s_logged_final) {
+    ESP_LOGI(TAG, "charger usb=%d chrg=%d stable_usb=%d raw=%d final=%d",
+             raw_usb ? 1 : 0, raw_chrg_low ? 1 : 0,
+             s_usb_present ? 1 : 0, (int)raw, (int)s_charge_status);
+    s_logged_raw = raw;
+    s_logged_final = s_charge_status;
+    s_logged_usb = s_usb_present;
+    s_logged_valid = true;
+  }
 }
 
 static void battery_monitor_task(void *pvParameters) {
@@ -326,6 +377,7 @@ void battery_level_read(battery_state *out_state) {
     result.percentage = 0;
 
   result.state = s_charge_status_valid ? s_charge_status : getChargeStatus();
+  result.usb_present = s_usb_present;
   s_cached_battery = result;
   s_cached_tick = now;
   s_cached_valid = true;

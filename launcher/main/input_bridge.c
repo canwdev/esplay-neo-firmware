@@ -18,6 +18,8 @@ static lv_timer_t *s_poll_timer;
 static bool s_block_enter_until_a_release;
 static bool s_swallow_until_all_released;
 static bool s_poll_dimmed;
+static bool s_wake_candidate_active;
+static input_gamepad_state s_wake_candidate_gp;
 
 #define INPUT_POLL_MS_ACTIVE 20
 #define INPUT_POLL_MS_DIMMED 50
@@ -37,6 +39,15 @@ static bool input_any_pressed(const input_gamepad_state *gp) {
       return true;
   }
   return false;
+}
+
+static bool input_same_pressed(const input_gamepad_state *a,
+                               const input_gamepad_state *b) {
+  for (int i = 0; i < GAMEPAD_INPUT_MAX; i++) {
+    if ((a->values[i] != 0) != (b->values[i] != 0))
+      return false;
+  }
+  return true;
 }
 
 static void input_bridge_sync_poll_period(void) {
@@ -69,18 +80,45 @@ static void input_poll_timer_cb(lv_timer_t *t) {
     }
   }
 
-  if (any_edge && !ui_backlight_is_on()) {
-    ui_backlight_set_on(true);
-    s_swallow_until_all_released = true;
-    /* Swallow the wake-up key press. */
-    s_last = gp;
-    s_last_valid = true;
-    return;
+  if (!ui_backlight_is_on()) {
+    bool woke = false;
+    if (s_wake_candidate_active) {
+      /* Require the key to stay pressed across two poll ticks so a short
+       * electrical/I2C glitch cannot wake the backlight by itself. */
+      if (any_pressed && input_same_pressed(&gp, &s_wake_candidate_gp))
+        woke = true;
+      s_wake_candidate_active = false;
+    }
+
+    if (!woke && any_edge) {
+      s_wake_candidate_active = true;
+      s_wake_candidate_gp = gp;
+      s_last = gp;
+      s_last_valid = true;
+      ui_backlight_process();
+      return;
+    }
+
+    if (woke) {
+      ui_backlight_set_on(true);
+      s_swallow_until_all_released = true;
+      /* Swallow the wake-up key press. */
+      s_last = gp;
+      s_last_valid = true;
+      ui_backlight_process();
+      return;
+    }
+
+    if (any_pressed || s_wake_candidate_active) {
+      ui_backlight_process();
+      if (preview_is_active())
+        preview_on_timer();
+      return;
+    }
   }
 
-  if (any_pressed) {
+  if (any_pressed)
     ui_backlight_refresh_timeout();
-  }
   ui_backlight_process();
 
   bool edge[GAMEPAD_INPUT_MAX];
@@ -170,6 +208,8 @@ void input_bridge_init(void) {
   memset(&s_sample, 0, sizeof(s_sample));
   s_swallow_until_all_released = false;
   s_poll_dimmed = false;
+  s_wake_candidate_active = false;
+  memset(&s_wake_candidate_gp, 0, sizeof(s_wake_candidate_gp));
   s_poll_timer = lv_timer_create(input_poll_timer_cb, INPUT_POLL_MS_ACTIVE, NULL);
   lv_timer_set_repeat_count(s_poll_timer, -1);
   input_bridge_sync_poll_period();

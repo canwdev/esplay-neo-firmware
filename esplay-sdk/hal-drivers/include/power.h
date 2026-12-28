@@ -1,5 +1,7 @@
 #pragma once
 
+#include <stdbool.h>
+
 // STATUS LED
 #define LED1 13
 
@@ -14,6 +16,7 @@ typedef struct {
   int millivolts;
   int percentage;
   charging_state state;
+  bool usb_present;
 } battery_state;
 
 void system_sleep();
