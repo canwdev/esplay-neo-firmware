@@ -4,6 +4,7 @@
 #include "driver/i2s_std.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -18,6 +19,7 @@
 
 #define MINIMP3_IMPLEMENTATION
 #include "minimp3.h"
+#include "mp3_probe.h"
 
 static const char *TAG = "audio";
 
@@ -55,6 +57,10 @@ static volatile uint8_t s_volume = 50;
 static volatile uint32_t s_gain_q15 = 8192;
 static volatile int32_t s_seek_delta_sec;
 static volatile bool s_seek_pending;
+static volatile uint32_t s_seek_base_ms;
+static volatile uint32_t s_seek_request_ms;
+static portMUX_TYPE s_seek_mux = portMUX_INITIALIZER_UNLOCKED;
+#define AUDIO_SEEK_COALESCE_MS 120u
 static volatile uint32_t s_play_gen;
 static uint32_t s_active_gen;
 static TaskHandle_t s_audio_task;
@@ -186,6 +192,8 @@ static esp_err_t i2s_setup(uint32_t sample_rate_hz) {
       I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
   chan_cfg.dma_desc_num = 8;
   chan_cfg.dma_frame_num = 512;
+  /* Never loop the last DMA buffer forever on an underrun; emit silence. */
+  chan_cfg.auto_clear_after_cb = true;
 
   esp_err_t err = i2s_new_channel(&chan_cfg, &s_tx_chan, NULL);
   if (err != ESP_OK)
@@ -293,9 +301,86 @@ static esp_err_t i2s_write_stereo_interleaved(int16_t *stereo, size_t samples) {
   return i2s_write_pcm(stereo, samples);
 }
 
+typedef struct {
+  uint32_t base_ms;
+  int32_t  delta_sec;
+} audio_seek_req_t;
+
+static uint32_t audio_now_ms(void) {
+  return (uint32_t)(esp_timer_get_time() / 1000);
+}
+
+static void audio_seek_clear(void) {
+  portENTER_CRITICAL(&s_seek_mux);
+  s_seek_pending = false;
+  s_seek_delta_sec = 0;
+  s_seek_base_ms = 0;
+  s_seek_request_ms = 0;
+  portEXIT_CRITICAL(&s_seek_mux);
+}
+
+static bool audio_take_seek(audio_seek_req_t *out) {
+  if (!out || !s_seek_pending)
+    return false;
+  bool taken = false;
+  portENTER_CRITICAL(&s_seek_mux);
+  if (s_seek_pending) {
+    out->base_ms = s_seek_base_ms;
+    out->delta_sec = s_seek_delta_sec;
+    s_seek_pending = false;
+    s_seek_delta_sec = 0;
+    taken = true;
+  }
+  portEXIT_CRITICAL(&s_seek_mux);
+  return taken;
+}
+
+static bool audio_seek_quiet_elapsed(void) {
+  uint32_t now = audio_now_ms();
+  bool quiet = false;
+  portENTER_CRITICAL(&s_seek_mux);
+  quiet = !s_seek_pending &&
+          (uint32_t)(now - s_seek_request_ms) >= AUDIO_SEEK_COALESCE_MS;
+  portEXIT_CRITICAL(&s_seek_mux);
+  return quiet;
+}
+
+static uint32_t audio_seek_target_ms(const audio_seek_req_t *seek,
+                                     uint32_t duration_ms) {
+  int64_t target = (int64_t)seek->base_ms + (int64_t)seek->delta_sec * 1000;
+  uint32_t max_target = duration_ms > 1000u ? duration_ms - 1000u : 0u;
+  if (target < 0)
+    return 0;
+  if ((uint32_t)target > max_target)
+    return max_target;
+  return (uint32_t)target;
+}
+
+static void audio_output_stop(void) {
+  amp_disable();
+  i2s_teardown();
+}
+
+static esp_err_t audio_output_restart_after_seek(uint32_t sample_rate_hz) {
+  if (sample_rate_hz == 0 || audio_should_abort())
+    return ESP_OK;
+  esp_err_t err = i2s_setup(sample_rate_hz);
+  if (err != ESP_OK)
+    return err;
+  /* Pre-fill the fresh DMA ring with silence so coming out of seek is clean. */
+  for (int sj = 0; sj < 4 && s_tx_chan && !audio_should_abort(); sj++) {
+    size_t nw = 0;
+    i2s_channel_write(s_tx_chan, s_silence_buf, sizeof(s_silence_buf), &nw,
+                      50);
+  }
+  if (!s_paused)
+    amp_enable();
+  return ESP_OK;
+}
+
 static bool audio_wait_while_paused(void) {
   if (!s_paused || audio_should_abort())
-    return s_seek_pending;
+    return false;
 
   while (s_paused && !audio_should_abort()) {
     if (s_seek_pending)
@@ -309,7 +394,7 @@ static bool audio_wait_while_paused(void) {
     vTaskDelay(pdMS_TO_TICKS(10));
   }
 
-  return s_seek_pending;
+  return false;
 }
 
 static esp_err_t wav_load_pcm_info(FILE *f, wav_pcm_info_t *out) {
@@ -418,20 +503,16 @@ static bool mp3_frame_info_valid(const mp3dec_frame_info_t *info, int samples) {
   return true;
 }
 
-static bool wav_apply_seek(FILE *f, const wav_pcm_info_t *info, int32_t delta_sec) {
-  if (!delta_sec)
-    return true;
-
+static bool wav_apply_seek_ms(FILE *f, const wav_pcm_info_t *info,
+                              uint32_t target_ms) {
   size_t fb = wav_frame_bytes(info);
-  int64_t delta_bytes =
-      (int64_t)delta_sec * (int64_t)info->sample_rate * (int64_t)fb;
-  int64_t new_pos = (int64_t)s_wav_position_bytes + delta_bytes;
-  if (new_pos < 0)
-    new_pos = 0;
-  if ((uint64_t)new_pos > info->data_size)
+  if (!fb)
+    return false;
+  uint64_t frames = (uint64_t)target_ms * info->sample_rate / 1000ULL;
+  uint64_t new_pos = frames * fb;
+  if (new_pos > info->data_size)
     new_pos = info->data_size;
-
-  new_pos -= new_pos % (int64_t)fb;
+  new_pos -= new_pos % fb;
   s_wav_position_bytes = (uint32_t)new_pos;
   s_position_ms = wav_bytes_to_ms(info, s_wav_position_bytes);
   return fseek(f, info->data_offset + (long)s_wav_position_bytes, SEEK_SET) == 0;
@@ -447,16 +528,35 @@ static esp_err_t stream_wav_body(FILE *f, const wav_pcm_info_t *info) {
   const size_t frame_bytes = wav_frame_bytes(info);
 
   while (remaining > 0 && !audio_should_abort()) {
-    if (audio_wait_while_paused()) {
-      if (s_seek_pending) {
-        int32_t delta = s_seek_delta_sec;
-        s_seek_pending = false;
-        s_seek_delta_sec = 0;
-        wav_apply_seek(f, info, delta);
-        remaining = info->data_size - s_wav_position_bytes;
+    bool paused_wait = audio_wait_while_paused();
+    audio_seek_req_t seek;
+    if (audio_take_seek(&seek)) {
+      audio_output_stop();
+      uint32_t target = audio_seek_target_ms(&seek, s_duration_ms);
+      ESP_LOGI(TAG, "seek target=%" PRIu32 "ms wav", target);
+      wav_apply_seek_ms(f, info, target);
+      remaining = info->data_size - s_wav_position_bytes;
+      /* Scrub with output muted: keep applying seek updates so the UI
+       * progress/lyrics track the key repeat, then rebuild I2S once. */
+      while (!audio_should_abort() && !audio_seek_quiet_elapsed()) {
+        if (audio_take_seek(&seek)) {
+          target = audio_seek_target_ms(&seek, s_duration_ms);
+          ESP_LOGI(TAG, "seek target=%" PRIu32 "ms wav", target);
+          wav_apply_seek_ms(f, info, target);
+          remaining = info->data_size - s_wav_position_bytes;
+        } else {
+          vTaskDelay(pdMS_TO_TICKS(5));
+        }
       }
+      if (audio_should_abort())
+        break;
+      esp_err_t seek_err = audio_output_restart_after_seek(info->sample_rate);
+      if (seek_err != ESP_OK)
+        return seek_err;
       continue;
     }
+    if (paused_wait)
+      continue;
 
     size_t want = remaining > sizeof(s_wav_raw) ? sizeof(s_wav_raw) : remaining;
     size_t rd = fread(raw, 1, want, f);
@@ -513,31 +613,39 @@ static uint32_t mp3_samples_to_ms(uint64_t samples, uint32_t hz) {
 
 static esp_err_t mp3_skip_to_ms(FILE *f, mp3dec_t *dec, uint32_t target_ms,
                                 uint8_t *buf, size_t buf_sz, size_t *buf_len,
-                                uint64_t *decoded_samples) {
-  if (fseek(f, 0, SEEK_SET) != 0)
+                                uint64_t *decoded_samples, long start_offset) {
+  if (fseek(f, start_offset, SEEK_SET) != 0)
     return ESP_FAIL;
 
   *buf_len = 0;
   *decoded_samples = 0;
+  s_position_ms = 0;
   mp3dec_init(dec);
 
   mp3dec_frame_info_t info;
   while (!audio_should_abort() && s_position_ms < target_ms) {
-    if (*buf_len < buf_sz / 2) {
+    if (*buf_len < 1024) {
       size_t n = fread(buf + *buf_len, 1, buf_sz - *buf_len, f);
-      if (n == 0)
-        break;
-      *buf_len += n;
+      if (n == 0) {
+        if (*buf_len == 0)
+          break;
+      } else {
+        *buf_len += n;
+      }
     }
+    if (*buf_len == 0)
+      break;
 
-    int consumed = 0;
-    while (consumed < (int)*buf_len) {
+    size_t consumed = 0;
+    while (consumed < *buf_len) {
       int samples = mp3dec_decode_frame(dec, buf + consumed,
-                                        (int)*buf_len - consumed,
+                                        (int)(*buf_len - consumed),
                                         s_stereo_expand, &info);
-      if (info.frame_bytes <= 0)
-        break;
-      consumed += info.frame_bytes;
+      if (info.frame_bytes <= 0) {
+        consumed += 1;
+        continue;
+      }
+      consumed += (size_t)info.frame_bytes;
 
       if (samples > 0) {
         if (info.hz)
@@ -545,86 +653,121 @@ static esp_err_t mp3_skip_to_ms(FILE *f, mp3dec_t *dec, uint32_t target_ms,
         *decoded_samples += (uint64_t)samples;
         s_position_ms = mp3_samples_to_ms(*decoded_samples, s_sample_rate);
         if (s_position_ms >= target_ms)
-          goto done;
+          break;
       }
     }
 
     if (consumed > 0) {
-      memmove(buf, buf + consumed, *buf_len - (size_t)consumed);
-      *buf_len -= (size_t)consumed;
+      memmove(buf, buf + consumed, *buf_len - consumed);
+      *buf_len -= consumed;
     } else {
       break;
     }
   }
 
-done:
   return ESP_OK;
 }
 
-/* Proportional-offset fast seek for CBR (and approximate for VBR) MP3.
- * Calculates target byte position as target_ms/duration_ms × file_size, then
- * scans forward up to 4 KB to find the next MP3 sync word.  Completes in
- * < 5 ms regardless of file length.
- *
- * file_size  – total byte length of the MP3 file (passed by stream_mp3_body)
- * cur_buf_len – bytes currently buffered in s_mp3_buf but not yet decoded;
- *              used together with ftell() to estimate the decoded byte position
- *              when s_duration_ms is zero (VBR / unknown bitrate). */
+/* Probe-based fast MP3 seek: uses the ID3-bounded media range and Xing/Info
+ * TOC for VBR (linear byte interpolation for CBR Info), then scans up to
+ * 16 KB for a validated Layer III frame header with a matching next frame.
+ * Falls back to the old proportional estimate only if probing failed. */
 static esp_err_t mp3_fast_seek(FILE *f, mp3dec_t *dec, uint32_t target_ms,
                                long file_size, size_t cur_buf_len,
-                               size_t *out_buf_len, uint64_t *decoded_samples) {
+                               size_t *out_buf_len, uint64_t *decoded_samples,
+                               const mp3_probe_t *probe) {
   if (s_sample_rate == 0 || file_size <= 0)
     return ESP_ERR_NOT_SUPPORTED;
 
-  /* Determine the effective duration for the proportional offset. */
-  uint32_t est_duration = s_duration_ms;
-  if (est_duration == 0) {
-    /* Fallback: derive duration from (decoded byte position) / (playback ms).
-     * decoded_byte ≈ ftell(f) − bytes still in the read-ahead buffer. */
-    if (s_position_ms == 0)
-      return ESP_ERR_NOT_SUPPORTED;
-    long read_head = ftell(f);
-    if (read_head < 0)
-      return ESP_FAIL;
-    long decoded_byte = read_head - (long)cur_buf_len;
-    if (decoded_byte <= 0)
-      return ESP_ERR_NOT_SUPPORTED;
-    est_duration = (uint32_t)((uint64_t)(unsigned long)file_size *
-                              (uint64_t)s_position_ms / (uint64_t)decoded_byte);
-    if (est_duration == 0)
-      return ESP_ERR_NOT_SUPPORTED;
+  long byte_pos = 0;
+  long scan_limit = file_size;
+  if (probe && probe->valid) {
+    byte_pos = mp3_probe_offset_for_ms(probe, target_ms);
+    scan_limit = probe->media_end;
+  } else {
+    /* Legacy fallback when probing failed. */
+    uint32_t est_duration = s_duration_ms;
+    if (est_duration == 0) {
+      if (s_position_ms == 0)
+        return ESP_ERR_NOT_SUPPORTED;
+      long read_head = ftell(f);
+      if (read_head < 0)
+        return ESP_FAIL;
+      long decoded_byte = read_head - (long)cur_buf_len;
+      if (decoded_byte <= 0)
+        return ESP_ERR_NOT_SUPPORTED;
+      est_duration = (uint32_t)((uint64_t)(unsigned long)file_size *
+                                (uint64_t)s_position_ms / (uint64_t)decoded_byte);
+      if (est_duration == 0)
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    byte_pos = (long)((uint64_t)target_ms * (uint64_t)(unsigned long)file_size /
+                      (uint64_t)est_duration);
   }
 
-  long byte_pos = (long)((uint64_t)target_ms * (uint64_t)(unsigned long)file_size /
-                         (uint64_t)est_duration);
   if (byte_pos < 0)
     byte_pos = 0;
-  if (byte_pos > file_size - 4)
-    byte_pos = file_size > 4 ? file_size - 4 : 0;
-
-  if (fseek(f, byte_pos, SEEK_SET) != 0)
+  if (byte_pos > scan_limit - 4)
+    byte_pos = scan_limit > 4 ? scan_limit - 4 : 0;
+  long search_start = byte_pos;
+  if (probe && probe->valid && byte_pos > probe->media_start + 2048)
+    search_start = byte_pos - 2048;
+  if (fseek(f, search_start, SEEK_SET) != 0)
     return ESP_FAIL;
 
-  /* Scan forward for the nearest sync word (0xFF 0xEx). */
-  uint8_t scan[256];
+  /* Scan for a validated Layer III frame header plus a matching next frame. */
+  uint8_t scan[260];
+  size_t  carry   = 0;
   size_t  scanned = 0;
-  while (scanned < 4096) {
-    size_t n = fread(scan, 1, sizeof(scan), f);
-    if (n < 2)
+  long    base    = search_start;
+  while (scanned < 16384) {
+    size_t n = fread(scan + carry, 1, 256, f);
+    if (n == 0)
       break;
-    for (size_t i = 0; i + 1 < n; i++) {
-      if (scan[i] == 0xFF && (scan[i + 1] & 0xE0) == 0xE0) {
-        long sync_pos = byte_pos + (long)(scanned + i);
-        if (fseek(f, sync_pos, SEEK_SET) != 0)
+    size_t total = carry + n;
+    for (size_t i = 0; i + 4 <= total; i++) {
+      uint32_t fb = 0, smp = 0, rate = 0, kbps = 0;
+      uint8_t ch = 0;
+      if (!mp3_probe_header_valid(scan + i, &fb, &smp, &rate, &kbps, &ch))
+        continue;
+      long cand = base + (long)i;
+      if (cand + (long)fb > scan_limit)
+        continue;
+      long resume = base + (long)total;
+      bool next_ok = true;
+      if (cand + (long)fb + 4 <= scan_limit) {
+        uint8_t nh[4];
+        uint32_t fb2 = 0, s2 = 0, r2 = 0, k2 = 0;
+        uint8_t c2 = 0;
+        if (fseek(f, cand + (long)fb, SEEK_SET) != 0 ||
+            fread(nh, 1, 4, f) != 4 ||
+            !mp3_probe_header_valid(nh, &fb2, &s2, &r2, &k2, &c2) ||
+            r2 != rate || s2 != smp) {
+          next_ok = false;
+        }
+      }
+      if (next_ok) {
+        if (fseek(f, cand, SEEK_SET) != 0)
           return ESP_FAIL;
         mp3dec_init(dec);
-        *out_buf_len     = 0;
-        *decoded_samples = (uint64_t)target_ms * (uint64_t)s_sample_rate / 1000;
-        s_position_ms    = target_ms;
+        *out_buf_len = 0;
+        *decoded_samples =
+            (uint64_t)target_ms *
+            (uint64_t)(probe && probe->valid ? probe->sample_rate : s_sample_rate) /
+            1000ULL;
+        s_position_ms = target_ms;
         return ESP_OK;
       }
+      if (fseek(f, resume, SEEK_SET) != 0)
+        return ESP_FAIL;
     }
     scanned += n;
+    size_t keep = total < 3 ? total : 3;
+    memmove(scan, scan + total - keep, keep);
+    carry = keep;
+    base += (long)(total - keep);
+    if (n < 256)
+      break;
   }
   return ESP_ERR_NOT_FOUND;
 }
@@ -632,7 +775,37 @@ static esp_err_t mp3_fast_seek(FILE *f, mp3dec_t *dec, uint32_t target_ms,
 #define MP3_IO_BUF_SZ 16384
 #define MP3_LOW_WATER (MP3_IO_BUF_SZ / 2)
 
-static esp_err_t stream_mp3_body(FILE *f, long file_size) {
+static void mp3_apply_seek_position(FILE *f, uint32_t target, long file_size,
+                                    const mp3_probe_t *probe, size_t unread,
+                                    size_t *out_fill,
+                                    uint64_t *decoded_samples,
+                                    bool *out_eof) {
+  size_t skip_len = 0;
+  *out_eof = false;
+  if (mp3_fast_seek(f, s_mp3_dec, target, file_size, unread, &skip_len,
+                    decoded_samples, probe) != ESP_OK) {
+    ESP_LOGW(TAG, "fast seek miss target=%" PRIu32 "ms", target);
+    /* Avoid a multi-second full-file decode on ESP32 (which would starve
+     * the UI): stop at end of stream instead of decoding the whole track. */
+    if (target > 30000 && file_size > 524288) {
+      skip_len = 0;
+      *decoded_samples = 0;
+      s_position_ms = s_duration_ms;
+      *out_eof = true;
+    } else {
+      long fallback_start = (probe && probe->valid) ? probe->media_start : 0;
+      s_position_ms = 0;
+      mp3_skip_to_ms(f, s_mp3_dec, target, s_mp3_buf, MP3_IO_BUF_SZ,
+                     &skip_len, decoded_samples, fallback_start);
+    }
+  }
+  *out_fill = skip_len;
+  if (!*out_eof)
+    s_position_ms = target;
+}
+
+static esp_err_t stream_mp3_body(FILE *f, long file_size,
+                                 const mp3_probe_t *probe) {
   mp3dec_init(s_mp3_dec);
 
   size_t   rd              = 0;
@@ -642,52 +815,59 @@ static esp_err_t stream_mp3_body(FILE *f, long file_size) {
   bool     got_audio_frame = false;
   bool     eof_reached     = false;
 
-  if (fseek(f, 0, SEEK_SET) != 0)
+  /* Decode from the first MPEG frame (including Info/Xing) so the decoder
+   * starts with clean bit-reservoir state; seek offsets still use media_start. */
+  long stream_start = (probe && probe->valid) ? probe->first_frame : 0;
+  if (fseek(f, stream_start, SEEK_SET) != 0)
     return ESP_FAIL;
 
   while (!audio_should_abort()) {
-    /* ---- pause / seek ---- */
-    if (audio_wait_while_paused()) {
-      if (s_seek_pending) {
-        int32_t delta  = s_seek_delta_sec;
-        s_seek_pending = false;
-        s_seek_delta_sec = 0;
-        int64_t target = (int64_t)s_position_ms + (int64_t)delta * 1000;
-        if (target < 0)
-          target = 0;
-        if ((uint32_t)target > s_duration_ms)
-          target = s_duration_ms;
-        eof_reached = false;
-        /* Stop I2S *before* seek so the DMA cannot loop stale audio into the
-         * DAC ("machine gun" artifact).  amp_disable cuts the speaker amp;
-         * i2s_teardown stops the I2S clock entirely, silencing UDA1334 too. */
-        amp_disable();
-        i2s_teardown();
-
-        size_t unread = fill - rd;
-        size_t skip_len = 0;
-        if (mp3_fast_seek(f, s_mp3_dec, (uint32_t)target, file_size, unread,
-                          &skip_len, &decoded_samples) != ESP_OK) {
-          mp3_skip_to_ms(f, s_mp3_dec, (uint32_t)target, s_mp3_buf,
-                         MP3_IO_BUF_SZ, &skip_len, &decoded_samples);
+    /* ---- pause / scrub seek ---- */
+    bool paused_wait = audio_wait_while_paused();
+    audio_seek_req_t seek;
+    if (audio_take_seek(&seek)) {
+      audio_output_stop();
+      uint32_t target = audio_seek_target_ms(&seek, s_duration_ms);
+      ESP_LOGI(TAG,
+               "seek target=%" PRIu32 "ms probe=%d vbr=%d toc=%d",
+               target, (probe && probe->valid) ? 1 : 0,
+               (probe && probe->is_vbr) ? 1 : 0,
+               (probe && probe->has_toc) ? 1 : 0);
+      size_t skip_len = 0;
+      mp3_apply_seek_position(f, target, file_size, probe, fill - rd,
+                              &skip_len, &decoded_samples, &eof_reached);
+      rd = 0;
+      fill = skip_len;
+      /* Scrub with output muted: keep applying key-repeat deltas so UI
+       * progress/lyrics advance, then rebuild I2S once on release. */
+      while (!audio_should_abort() && !audio_seek_quiet_elapsed()) {
+        if (audio_take_seek(&seek)) {
+          target = audio_seek_target_ms(&seek, s_duration_ms);
+          ESP_LOGI(TAG,
+                   "seek target=%" PRIu32 "ms probe=%d vbr=%d toc=%d",
+                   target, (probe && probe->valid) ? 1 : 0,
+                   (probe && probe->is_vbr) ? 1 : 0,
+                   (probe && probe->has_toc) ? 1 : 0);
+          mp3_apply_seek_position(f, target, file_size, probe, fill,
+                                  &skip_len, &decoded_samples, &eof_reached);
+          rd = 0;
+          fill = skip_len;
+        } else {
+          vTaskDelay(pdMS_TO_TICKS(5));
         }
-        rd = 0;
-        fill = skip_len;
-
-        /* Restart I2S with a fresh DMA ring buffer.  Pre-fill it with silence
-         * so the amp comes up cleanly with no pop or audio-position artifact. */
-        if (s_sample_rate > 0 && !audio_should_abort()) {
-          i2s_setup(s_sample_rate);
-          for (int sj = 0; sj < 4 && s_tx_chan && !audio_should_abort(); sj++) {
-            size_t nw = 0;
-            i2s_channel_write(s_tx_chan, s_silence_buf, sizeof(s_silence_buf),
-                              &nw, 50);
-          }
-        }
-        amp_enable();
+      }
+      if (audio_should_abort())
+        break;
+      if (!eof_reached) {
+        esp_err_t restart_err =
+            audio_output_restart_after_seek(s_sample_rate);
+        if (restart_err != ESP_OK)
+          return restart_err;
       }
       continue;
     }
+    if (paused_wait)
+      continue;
 
     /* ---- low-water batch refill (no per-frame memmove) ---- */
     if (!eof_reached && (fill - rd) < MP3_LOW_WATER) {
@@ -744,17 +924,21 @@ static esp_err_t stream_mp3_body(FILE *f, long file_size) {
 
     /* ---- I2S setup on first valid frame ---- */
     if (!rate_set) {
-      esp_err_t err = i2s_setup((uint32_t)info.hz);
+      esp_err_t err = audio_output_restart_after_seek((uint32_t)info.hz);
       ESP_LOGD(TAG, "i2s_setup hz=%d result=%s", info.hz, esp_err_to_name(err));
       if (err != ESP_OK)
         return err;
       s_sample_rate = (uint32_t)info.hz;
       rate_set      = true;
-      amp_enable();
-      /* CBR duration estimate: duration_ms = file_bytes * 8 / bitrate_kbps. */
-      if (file_size > 0 && info.bitrate_kbps > 0)
-        s_duration_ms = (uint32_t)((uint64_t)(unsigned long)file_size * 8ULL /
-                                   (uint64_t)info.bitrate_kbps);
+      /* CBR duration estimate only when probing did not provide one. */
+      if (s_duration_ms == 0 && file_size > 0 && info.bitrate_kbps > 0) {
+        long media_bytes = (probe && probe->valid)
+                               ? (long)probe->media_bytes
+                               : file_size;
+        s_duration_ms =
+            (uint32_t)((uint64_t)(unsigned long)media_bytes * 8ULL /
+                       (uint64_t)info.bitrate_kbps);
+      }
     } else if ((uint32_t)info.hz != s_sample_rate) {
       /* Drop frames with a different sample rate to avoid speed artifacts. */
       continue;
@@ -799,11 +983,12 @@ static esp_err_t play_wav_file(FILE *f) {
   s_duration_ms = wav_bytes_to_ms(&wi, wi.data_size);
   s_position_ms = 0;
 
-  err = i2s_setup(wi.sample_rate);
+  /* Set up fresh I2S and pre-fill silence before enabling the amplifier, so
+   * track changes start cleanly instead of popping/noisy output. */
+  err = audio_output_restart_after_seek(wi.sample_rate);
   if (err != ESP_OK)
     return err;
 
-  amp_enable();
   err = stream_wav_body(f, &wi);
   return err;
 }
@@ -828,16 +1013,26 @@ static esp_err_t play_mp3_file(FILE *f) {
   s_duration_ms = 0;
   s_position_ms = 0;
 
+  mp3_probe_t probe;
+  bool probe_ok = mp3_probe_file(f, file_size, &probe);
+  if (probe_ok) {
+    s_sample_rate = probe.sample_rate;
+    s_duration_ms = probe.duration_ms;
+    s_track_channels = probe.channels;
+    s_track_bitrate_kbps = probe.bitrate_kbps;
+    s_track_mp3_vbr = probe.is_vbr;
+  }
+
   /* amp_enable is deferred to stream_mp3_body after i2s_setup to avoid
    * amplifier noise during I2S initialization (mirrors the WAV path). */
-  esp_err_t err = stream_mp3_body(f, file_size);
+  esp_err_t err = stream_mp3_body(f, file_size, probe_ok ? &probe : NULL);
   if (err != ESP_OK)
     return err;
 
   if (s_sample_rate > 0)
     ESP_LOGI(TAG, "MP3 streaming sample rate=%" PRIu32, s_sample_rate);
 
-  /* Duration fallback: CBR estimate only if we know bitrate from first valid frame. */
+  /* Duration fallback if even the first valid frame did not yield one. */
   if (s_duration_ms == 0 && file_size > 0 && s_position_ms > 0)
     s_duration_ms = s_position_ms;
 
@@ -879,6 +1074,18 @@ static char *audio_take_pending(uint32_t *out_gen) {
   return path;
 }
 
+static void audio_output_drain_natural(void) {
+  if (!s_tx_chan || !s_i2s_enabled || audio_should_abort())
+    return;
+  /* Let the final queued audio play out into silence before shutting down
+   * I2S, avoiding an abrupt cut/click at natural track end. */
+  for (int i = 0; i < 4 && s_tx_chan && !audio_should_abort(); i++) {
+    size_t nw = 0;
+    i2s_channel_write(s_tx_chan, s_silence_buf, sizeof(s_silence_buf), &nw,
+                      100);
+  }
+}
+
 static void audio_task_main(void *arg) {
   (void)arg;
   for (;;) {
@@ -895,8 +1102,7 @@ static void audio_task_main(void *arg) {
     s_paused = false;
     s_position_ms = 0;
     s_duration_ms = 0;
-    s_seek_pending = false;
-    s_seek_delta_sec = 0;
+    audio_seek_clear();
 
     ESP_LOGD(TAG, "start path=%s", path);
     FILE *f = fopen(path, "rb");
@@ -928,6 +1134,9 @@ static void audio_task_main(void *arg) {
     else if (err != ESP_OK && !audio_should_abort())
       ESP_LOGE(TAG, "Playback failed: %s", esp_err_to_name(err));
     fclose(f);
+
+    if (!audio_should_abort())
+      audio_output_drain_natural();
 
     amp_disable();
     i2s_teardown();
@@ -1003,14 +1212,19 @@ void audio_toggle_pause(void) {
 bool audio_is_paused(void) { return s_paused; }
 
 void audio_seek_seconds(int delta) {
-  if (!s_playing)
+  if (!s_playing || delta == 0)
     return;
-  if (s_seek_pending)
+  uint32_t now = audio_now_ms();
+  portENTER_CRITICAL(&s_seek_mux);
+  if (s_seek_pending) {
     s_seek_delta_sec += delta;
-  else {
+  } else {
     s_seek_delta_sec = delta;
+    s_seek_base_ms = s_position_ms;
     s_seek_pending = true;
   }
+  s_seek_request_ms = now;
+  portEXIT_CRITICAL(&s_seek_mux);
 }
 
 uint32_t audio_get_position_ms(void) { return s_position_ms; }

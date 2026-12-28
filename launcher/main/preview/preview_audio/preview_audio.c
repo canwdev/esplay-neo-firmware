@@ -113,6 +113,15 @@ static const input_repeat_config_t s_audio_adjust_repeat = {
     .max_scale = AUDIO_ADJUST_MAX_SCALE,
 };
 
+/* Seek hold advances more slowly than volume so a long press does not jump
+ * straight past the end of a normal song. */
+static const input_repeat_config_t s_seek_repeat_config = {
+    .initial_delay_ms = 350,
+    .repeat_delay_ms = 160,
+    .accel_every = 6,
+    .max_scale = 2,
+};
+
 /* ------------------------------------------------------------------ helpers */
 
 static void preview_audio_ensure_session_timer(void) {
@@ -684,10 +693,10 @@ static void preview_audio_seek_hold_tick(const input_gamepad_state *gp) {
   uint32_t dir = right ? GAMEPAD_INPUT_RIGHT : GAMEPAD_INPUT_LEFT;
   uint16_t repeat_count = 0;
   if (!input_repeat_tick(&s_seek_repeat, true, dir, now,
-                         &s_audio_adjust_repeat, &repeat_count))
+                         &s_seek_repeat_config, &repeat_count))
     return;
 
-  int scale = input_repeat_scale_for_count(&s_audio_adjust_repeat, repeat_count);
+  int scale = input_repeat_scale_for_count(&s_seek_repeat_config, repeat_count);
   int delta = AUDIO_SEEK_STEP_SECONDS * scale;
   preview_audio_apply_seek_delta((right ? 1 : -1) * delta);
 }
@@ -876,13 +885,13 @@ static bool preview_audio_on_key(const input_gamepad_state *gp,
   if (edge[GAMEPAD_INPUT_LEFT]) {
     preview_audio_apply_seek_delta(-AUDIO_SEEK_STEP_SECONDS);
     input_repeat_arm(&s_seek_repeat, GAMEPAD_INPUT_LEFT, lv_tick_get(),
-                     &s_audio_adjust_repeat);
+                     &s_seek_repeat_config);
     return true;
   }
   if (edge[GAMEPAD_INPUT_RIGHT]) {
     preview_audio_apply_seek_delta(AUDIO_SEEK_STEP_SECONDS);
     input_repeat_arm(&s_seek_repeat, GAMEPAD_INPUT_RIGHT, lv_tick_get(),
-                     &s_audio_adjust_repeat);
+                     &s_seek_repeat_config);
     return true;
   }
   if (edge[GAMEPAD_INPUT_L]) {

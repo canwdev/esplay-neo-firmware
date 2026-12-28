@@ -2,6 +2,7 @@
 #include "eq.h"
 
 #include "platform_log.h"
+#include "platform_time.h"
 #include "sim_compat.h"
 
 #include <SDL.h>
@@ -15,6 +16,7 @@
 
 #define MINIMP3_IMPLEMENTATION
 #include "minimp3.h"
+#include "mp3_probe.h"
 
 static const char *TAG = "audio_sim";
 
@@ -22,6 +24,7 @@ static const char *TAG = "audio_sim";
 #define AUDIO_OUTPUT_QUEUE_MAX_MS    320
 #define AUDIO_WAIT_SLICE_MS          10
 #define MP3_IO_BUF_SZ                16384
+#define AUDIO_SEEK_COALESCE_MS       120u
 
 typedef enum {
   AUDIO_SIM_OK = 0,
@@ -53,6 +56,8 @@ static bool s_paused;
 static uint8_t s_volume = 50;
 static int32_t s_seek_delta_sec;
 static bool s_seek_pending;
+static uint32_t s_seek_base_ms;
+static uint32_t s_seek_request_ms;
 static uint32_t s_position_ms;
 static uint32_t s_duration_ms;
 static uint32_t s_sample_rate;
@@ -102,6 +107,8 @@ static void audio_mark_playing(bool playing) {
     s_paused = false;
     s_seek_pending = false;
     s_seek_delta_sec = 0;
+    s_seek_base_ms = 0;
+    s_seek_request_ms = 0;
   }
   audio_unlock();
 }
@@ -189,17 +196,42 @@ static void audio_update_mp3_frame_info(const mp3dec_frame_info_t *info) {
   audio_unlock();
 }
 
-static bool audio_take_seek_request(int32_t *out_delta_sec) {
+static bool audio_take_seek_request(int32_t *out_delta_sec,
+                                    uint32_t *out_base_ms) {
   bool has_seek = false;
   audio_lock();
   if (s_seek_pending) {
     has_seek = true;
     if (out_delta_sec)
       *out_delta_sec = s_seek_delta_sec;
+    if (out_base_ms)
+      *out_base_ms = s_seek_base_ms;
     s_seek_pending = false;
+    s_seek_delta_sec = 0;
   }
   audio_unlock();
   return has_seek;
+}
+
+static bool audio_seek_quiet_elapsed(void) {
+  uint32_t now = platform_millis();
+  bool quiet;
+  audio_lock();
+  quiet = !s_seek_pending &&
+          (uint32_t)(now - s_seek_request_ms) >= AUDIO_SEEK_COALESCE_MS;
+  audio_unlock();
+  return quiet;
+}
+
+static uint32_t audio_seek_target_ms(int32_t delta_sec, uint32_t base_ms,
+                                     uint32_t duration_ms) {
+  int64_t target = (int64_t)base_ms + (int64_t)delta_sec * 1000;
+  uint32_t max_target = duration_ms > 1000u ? duration_ms - 1000u : 0u;
+  if (target < 0)
+    return 0;
+  if ((uint32_t)target > max_target)
+    return max_target;
+  return (uint32_t)target;
 }
 
 static size_t audio_device_bytes_per_second(void) {
@@ -316,21 +348,21 @@ static bool audio_wait_while_paused(void) {
   for (;;) {
     bool paused;
     bool stop;
-    bool seek_pending;
+    bool seek_due;
 
     audio_lock();
     paused = s_paused;
     stop = s_stop_requested;
-    seek_pending = s_seek_pending;
+    seek_due = s_seek_pending;
     audio_unlock();
 
     if (!paused || stop)
-      return seek_pending;
+      return false;
 
     if (s_audio_device != 0)
       SDL_PauseAudioDevice(s_audio_device, 1);
 
-    if (seek_pending)
+    if (seek_due)
       return true;
 
     SDL_Delay(AUDIO_WAIT_SLICE_MS);
@@ -580,19 +612,16 @@ static bool audio_write_stereo_interleaved(int16_t *stereo, size_t samples) {
   return audio_write_pcm(stereo, samples);
 }
 
-static bool wav_apply_seek(FILE *f, const wav_pcm_info_t *info, int32_t delta_sec) {
-  if (!delta_sec)
-    return true;
-
+static bool wav_apply_seek_ms(FILE *f, const wav_pcm_info_t *info,
+                              uint32_t target_ms) {
   size_t frame_bytes = wav_frame_bytes(info);
-  int64_t delta_bytes =
-      (int64_t)delta_sec * (int64_t)info->sample_rate * (int64_t)frame_bytes;
-  int64_t new_pos = (int64_t)s_wav_position_bytes + delta_bytes;
-  if (new_pos < 0)
-    new_pos = 0;
-  if ((uint64_t)new_pos > info->data_size)
+  if (!frame_bytes)
+    return false;
+  uint64_t frames = (uint64_t)target_ms * info->sample_rate / 1000ULL;
+  uint64_t new_pos = frames * frame_bytes;
+  if (new_pos > info->data_size)
     new_pos = info->data_size;
-  new_pos -= new_pos % (int64_t)frame_bytes;
+  new_pos -= new_pos % frame_bytes;
 
   s_wav_position_bytes = (uint32_t)new_pos;
   audio_set_position(wav_bytes_to_ms(info, s_wav_position_bytes));
@@ -608,15 +637,31 @@ static audio_sim_status_t stream_wav_body(FILE *f, const wav_pcm_info_t *info) {
   const size_t frame_bytes = wav_frame_bytes(info);
 
   while (remaining > 0 && !audio_should_stop()) {
-    if (audio_wait_while_paused()) {
-      int32_t delta_sec = 0;
-      if (audio_take_seek_request(&delta_sec)) {
-        audio_discard_buffered_output();
-        wav_apply_seek(f, info, delta_sec);
-        remaining = info->data_size - s_wav_position_bytes;
+    bool paused_wait = audio_wait_while_paused();
+    int32_t delta_sec = 0;
+    uint32_t base_ms = 0;
+    if (audio_take_seek_request(&delta_sec, &base_ms)) {
+      uint32_t target = audio_seek_target_ms(delta_sec, base_ms, s_duration_ms);
+      platform_log(PLATFORM_LOG_INFO, TAG, "seek target=%lums wav",
+                   (unsigned long)target);
+      audio_discard_buffered_output();
+      wav_apply_seek_ms(f, info, target);
+      remaining = info->data_size - s_wav_position_bytes;
+      while (!audio_should_stop() && !audio_seek_quiet_elapsed()) {
+        if (audio_take_seek_request(&delta_sec, &base_ms)) {
+          target = audio_seek_target_ms(delta_sec, base_ms, s_duration_ms);
+          platform_log(PLATFORM_LOG_INFO, TAG, "seek target=%lums wav",
+                       (unsigned long)target);
+          wav_apply_seek_ms(f, info, target);
+          remaining = info->data_size - s_wav_position_bytes;
+        } else {
+          SDL_Delay(5);
+        }
       }
       continue;
     }
+    if (paused_wait)
+      continue;
 
     size_t want = remaining > sizeof(raw) ? sizeof(raw) : remaining;
     size_t rd = fread(raw, 1, want, f);
@@ -674,31 +719,40 @@ static uint32_t mp3_samples_to_ms(uint64_t samples, uint32_t hz) {
 static audio_sim_status_t mp3_skip_to_ms(FILE *f, mp3dec_t *dec,
                                          uint32_t target_ms, uint8_t *buf,
                                          size_t buf_sz, size_t *buf_len,
-                                         uint64_t *decoded_samples) {
-  if (fseek(f, 0, SEEK_SET) != 0)
+                                         uint64_t *decoded_samples,
+                                         long start_offset) {
+  if (fseek(f, start_offset, SEEK_SET) != 0)
     return AUDIO_SIM_FAIL;
 
   *buf_len = 0;
   *decoded_samples = 0;
+  audio_set_position(0);
   mp3dec_init(dec);
 
   mp3dec_frame_info_t info;
   while (!audio_should_stop() && s_position_ms < target_ms) {
-    if (*buf_len < buf_sz / 2) {
+    if (*buf_len < 1024) {
       size_t n = fread(buf + *buf_len, 1, buf_sz - *buf_len, f);
-      if (n == 0)
-        break;
-      *buf_len += n;
+      if (n == 0) {
+        if (*buf_len == 0)
+          break;
+      } else {
+        *buf_len += n;
+      }
     }
+    if (*buf_len == 0)
+      break;
 
-    int consumed = 0;
-    while (consumed < (int)*buf_len) {
+    size_t consumed = 0;
+    while (consumed < *buf_len) {
       int samples = mp3dec_decode_frame(dec, buf + consumed,
-                                        (int)*buf_len - consumed,
+                                        (int)(*buf_len - consumed),
                                         s_stereo_expand, &info);
-      if (info.frame_bytes <= 0)
-        break;
-      consumed += info.frame_bytes;
+      if (info.frame_bytes <= 0) {
+        consumed += 1;
+        continue;
+      }
+      consumed += (size_t)info.frame_bytes;
 
       if (samples > 0) {
         if (info.hz > 0) {
@@ -707,80 +761,151 @@ static audio_sim_status_t mp3_skip_to_ms(FILE *f, mp3dec_t *dec,
         *decoded_samples += (uint64_t)samples;
         audio_set_position(mp3_samples_to_ms(*decoded_samples, s_sample_rate));
         if (s_position_ms >= target_ms)
-          goto done;
+          break;
       }
     }
 
     if (consumed > 0) {
-      memmove(buf, buf + consumed, *buf_len - (size_t)consumed);
-      *buf_len -= (size_t)consumed;
+      memmove(buf, buf + consumed, *buf_len - consumed);
+      *buf_len -= consumed;
     } else {
       break;
     }
   }
 
-done:
   return AUDIO_SIM_OK;
 }
 
-static audio_sim_status_t mp3_fast_seek(FILE *f, mp3dec_t *dec, uint32_t target_ms,
-                                        long file_size, size_t cur_buf_len,
+static audio_sim_status_t mp3_fast_seek(FILE *f, mp3dec_t *dec,
+                                        uint32_t target_ms, long file_size,
+                                        size_t cur_buf_len,
                                         size_t *out_buf_len,
-                                        uint64_t *decoded_samples) {
+                                        uint64_t *decoded_samples,
+                                        const mp3_probe_t *probe) {
   if (s_sample_rate == 0 || file_size <= 0)
     return AUDIO_SIM_UNSUPPORTED;
 
-  uint32_t est_duration = s_duration_ms;
-  if (est_duration == 0) {
-    if (s_position_ms == 0)
-      return AUDIO_SIM_UNSUPPORTED;
-    long read_head = ftell(f);
-    if (read_head < 0)
-      return AUDIO_SIM_FAIL;
-    long decoded_byte = read_head - (long)cur_buf_len;
-    if (decoded_byte <= 0)
-      return AUDIO_SIM_UNSUPPORTED;
-    est_duration = (uint32_t)((uint64_t)(unsigned long)file_size *
-                              (uint64_t)s_position_ms / (uint64_t)decoded_byte);
-    if (est_duration == 0)
-      return AUDIO_SIM_UNSUPPORTED;
+  long byte_pos = 0;
+  long scan_limit = file_size;
+  if (probe && probe->valid) {
+    byte_pos = mp3_probe_offset_for_ms(probe, target_ms);
+    scan_limit = probe->media_end;
+  } else {
+    uint32_t est_duration = s_duration_ms;
+    if (est_duration == 0) {
+      if (s_position_ms == 0)
+        return AUDIO_SIM_UNSUPPORTED;
+      long read_head = ftell(f);
+      if (read_head < 0)
+        return AUDIO_SIM_FAIL;
+      long decoded_byte = read_head - (long)cur_buf_len;
+      if (decoded_byte <= 0)
+        return AUDIO_SIM_UNSUPPORTED;
+      est_duration = (uint32_t)((uint64_t)(unsigned long)file_size *
+                                (uint64_t)s_position_ms /
+                                (uint64_t)decoded_byte);
+      if (est_duration == 0)
+        return AUDIO_SIM_UNSUPPORTED;
+    }
+    byte_pos = (long)((uint64_t)target_ms *
+                      (uint64_t)(unsigned long)file_size /
+                      (uint64_t)est_duration);
   }
 
-  long byte_pos = (long)((uint64_t)target_ms * (uint64_t)(unsigned long)file_size /
-                         (uint64_t)est_duration);
   if (byte_pos < 0)
     byte_pos = 0;
-  if (byte_pos > file_size - 4)
-    byte_pos = file_size > 4 ? file_size - 4 : 0;
-  if (fseek(f, byte_pos, SEEK_SET) != 0)
+  if (byte_pos > scan_limit - 4)
+    byte_pos = scan_limit > 4 ? scan_limit - 4 : 0;
+  long search_start = byte_pos;
+  if (probe && probe->valid && byte_pos > probe->media_start + 2048)
+    search_start = byte_pos - 2048;
+  if (fseek(f, search_start, SEEK_SET) != 0)
     return AUDIO_SIM_FAIL;
 
-  uint8_t scan[256];
+  uint8_t scan[260];
+  size_t carry = 0;
   size_t scanned = 0;
-  while (scanned < 4096) {
-    size_t n = fread(scan, 1, sizeof(scan), f);
-    if (n < 2)
+  long base = search_start;
+  while (scanned < 16384) {
+    size_t n = fread(scan + carry, 1, 256, f);
+    if (n == 0)
       break;
-    for (size_t i = 0; i + 1 < n; i++) {
-      if (scan[i] == 0xFF && (scan[i + 1] & 0xE0) == 0xE0) {
-        long sync_pos = byte_pos + (long)(scanned + i);
-        if (fseek(f, sync_pos, SEEK_SET) != 0)
+    size_t total = carry + n;
+    for (size_t i = 0; i + 4 <= total; i++) {
+      uint32_t fb = 0, smp = 0, rate = 0, kbps = 0;
+      uint8_t ch = 0;
+      if (!mp3_probe_header_valid(scan + i, &fb, &smp, &rate, &kbps, &ch))
+        continue;
+      long cand = base + (long)i;
+      if (cand + (long)fb > scan_limit)
+        continue;
+      long resume = base + (long)total;
+      bool next_ok = true;
+      if (cand + (long)fb + 4 <= scan_limit) {
+        uint8_t nh[4];
+        uint32_t fb2 = 0, s2 = 0, r2 = 0, k2 = 0;
+        uint8_t c2 = 0;
+        if (fseek(f, cand + (long)fb, SEEK_SET) != 0 ||
+            fread(nh, 1, 4, f) != 4 ||
+            !mp3_probe_header_valid(nh, &fb2, &s2, &r2, &k2, &c2) ||
+            r2 != rate || s2 != smp) {
+          next_ok = false;
+        }
+      }
+      if (next_ok) {
+        if (fseek(f, cand, SEEK_SET) != 0)
           return AUDIO_SIM_FAIL;
         mp3dec_init(dec);
         *out_buf_len = 0;
         *decoded_samples =
-            (uint64_t)target_ms * (uint64_t)s_sample_rate / 1000ULL;
+            (uint64_t)target_ms *
+            (uint64_t)(probe && probe->valid ? probe->sample_rate : s_sample_rate) /
+            1000ULL;
         audio_set_position(target_ms);
         return AUDIO_SIM_OK;
       }
+      if (fseek(f, resume, SEEK_SET) != 0)
+        return AUDIO_SIM_FAIL;
     }
     scanned += n;
+    size_t keep = total < 3 ? total : 3;
+    memmove(scan, scan + total - keep, keep);
+    carry = keep;
+    base += (long)(total - keep);
+    if (n < 256)
+      break;
   }
 
   return AUDIO_SIM_NOT_FOUND;
 }
 
-static audio_sim_status_t stream_mp3_body(FILE *f, long file_size) {
+static void mp3_apply_seek_position(FILE *f, uint32_t target,
+                                    long file_size, const mp3_probe_t *probe,
+                                    size_t unread, size_t *out_buf_len,
+                                    uint64_t *decoded_samples, bool *out_eof) {
+  size_t skip_len = 0;
+  *out_eof = false;
+  if (mp3_fast_seek(f, s_mp3_dec, target, file_size, unread, &skip_len,
+                    decoded_samples, probe) != AUDIO_SIM_OK) {
+    platform_log(PLATFORM_LOG_WARN, TAG,
+                 "fast seek miss target=%lums", (unsigned long)target);
+    if (target > 30000 && file_size > 524288) {
+      skip_len = 0;
+      *decoded_samples = 0;
+      *out_eof = true;
+    } else {
+      long fallback_start = (probe && probe->valid) ? probe->media_start : 0;
+      audio_set_position(0);
+      mp3_skip_to_ms(f, s_mp3_dec, target, s_mp3_buf, MP3_IO_BUF_SZ,
+                     &skip_len, decoded_samples, fallback_start);
+    }
+  }
+  *out_buf_len = skip_len;
+  audio_set_position(*out_eof ? s_duration_ms : target);
+}
+
+static audio_sim_status_t stream_mp3_body(FILE *f, long file_size,
+                                          const mp3_probe_t *probe) {
   mp3dec_init(s_mp3_dec);
 
   size_t buf_len = 0;
@@ -789,29 +914,42 @@ static audio_sim_status_t stream_mp3_body(FILE *f, long file_size) {
   bool got_audio_frame = false;
   bool eof_reached = false;
 
-  if (fseek(f, 0, SEEK_SET) != 0)
+  long stream_start = (probe && probe->valid) ? probe->first_frame : 0;
+  if (fseek(f, stream_start, SEEK_SET) != 0)
     return AUDIO_SIM_FAIL;
 
   while (!audio_should_stop()) {
-    if (audio_wait_while_paused()) {
-      int32_t delta_sec = 0;
-      if (audio_take_seek_request(&delta_sec)) {
-        int64_t target = (int64_t)s_position_ms + (int64_t)delta_sec * 1000;
-        if (target < 0)
-          target = 0;
-        if ((uint32_t)target > s_duration_ms)
-          target = s_duration_ms;
-
-        eof_reached = false;
-        audio_discard_buffered_output();
-        if (mp3_fast_seek(f, s_mp3_dec, (uint32_t)target, file_size, buf_len,
-                          &buf_len, &decoded_samples) != AUDIO_SIM_OK) {
-          mp3_skip_to_ms(f, s_mp3_dec, (uint32_t)target, s_mp3_buf,
-                         MP3_IO_BUF_SZ, &buf_len, &decoded_samples);
+    bool paused_wait = audio_wait_while_paused();
+    int32_t delta_sec = 0;
+    uint32_t base_ms = 0;
+    if (audio_take_seek_request(&delta_sec, &base_ms)) {
+      uint32_t target = audio_seek_target_ms(delta_sec, base_ms, s_duration_ms);
+      platform_log(PLATFORM_LOG_INFO, TAG,
+                   "seek target=%lums probe=%d vbr=%d toc=%d",
+                   (unsigned long)target, (probe && probe->valid) ? 1 : 0,
+                   (probe && probe->is_vbr) ? 1 : 0,
+                   (probe && probe->has_toc) ? 1 : 0);
+      audio_discard_buffered_output();
+      mp3_apply_seek_position(f, target, file_size, probe, buf_len, &buf_len,
+                              &decoded_samples, &eof_reached);
+      while (!audio_should_stop() && !audio_seek_quiet_elapsed()) {
+        if (audio_take_seek_request(&delta_sec, &base_ms)) {
+          target = audio_seek_target_ms(delta_sec, base_ms, s_duration_ms);
+          platform_log(PLATFORM_LOG_INFO, TAG,
+                       "seek target=%lums probe=%d vbr=%d toc=%d",
+                       (unsigned long)target, (probe && probe->valid) ? 1 : 0,
+                       (probe && probe->is_vbr) ? 1 : 0,
+                       (probe && probe->has_toc) ? 1 : 0);
+          mp3_apply_seek_position(f, target, file_size, probe, buf_len,
+                                  &buf_len, &decoded_samples, &eof_reached);
+        } else {
+          SDL_Delay(5);
         }
       }
       continue;
     }
+    if (paused_wait)
+      continue;
 
     if (!eof_reached && buf_len < MP3_IO_BUF_SZ) {
       size_t n = fread(s_mp3_buf + buf_len, 1, MP3_IO_BUF_SZ - buf_len, f);
@@ -850,8 +988,11 @@ static audio_sim_status_t stream_mp3_body(FILE *f, long file_size) {
       if (!audio_stream_setup((uint32_t)info.hz))
         return AUDIO_SIM_FAIL;
       rate_set = true;
-      if (file_size > 0 && info.bitrate_kbps > 0) {
-        audio_set_duration((uint32_t)((uint64_t)(unsigned long)file_size * 8ULL /
+      if (s_duration_ms == 0 && file_size > 0 && info.bitrate_kbps > 0) {
+        long media_bytes = (probe && probe->valid)
+                               ? (long)probe->media_bytes
+                               : file_size;
+        audio_set_duration((uint32_t)((uint64_t)(unsigned long)media_bytes * 8ULL /
                                       (uint64_t)info.bitrate_kbps));
       }
     } else if ((uint32_t)info.hz != s_sample_rate) {
@@ -905,7 +1046,18 @@ static audio_sim_status_t play_mp3_file(FILE *f) {
     return AUDIO_SIM_FAIL;
 
   audio_reset_track_state(true);
-  return stream_mp3_body(f, file_size);
+  mp3_probe_t probe;
+  bool probe_ok = mp3_probe_file(f, file_size, &probe);
+  if (probe_ok) {
+    audio_set_sample_rate(probe.sample_rate);
+    audio_set_duration(probe.duration_ms);
+    audio_lock();
+    s_track_channels = probe.channels;
+    s_track_bitrate_kbps = probe.bitrate_kbps;
+    s_track_mp3_vbr = probe.is_vbr;
+    audio_unlock();
+  }
+  return stream_mp3_body(f, file_size, probe_ok ? &probe : NULL);
 }
 
 static int play_thread_main(void *arg) {
@@ -993,6 +1145,8 @@ void audio_play_file_async(const char *path) {
   s_paused = false;
   s_seek_pending = false;
   s_seek_delta_sec = 0;
+  s_seek_base_ms = 0;
+  s_seek_request_ms = 0;
   audio_unlock();
 
   SDL_Thread *thread =
@@ -1087,11 +1241,18 @@ bool audio_is_paused(void) {
 }
 
 void audio_seek_seconds(int delta) {
-  if (!audio_is_playing())
+  if (!audio_is_playing() || delta == 0)
     return;
+  uint32_t now = platform_millis();
   audio_lock();
-  s_seek_delta_sec = delta;
-  s_seek_pending = true;
+  if (s_seek_pending) {
+    s_seek_delta_sec += delta;
+  } else {
+    s_seek_delta_sec = delta;
+    s_seek_base_ms = s_position_ms;
+    s_seek_pending = true;
+  }
+  s_seek_request_ms = now;
   audio_unlock();
 }
 
