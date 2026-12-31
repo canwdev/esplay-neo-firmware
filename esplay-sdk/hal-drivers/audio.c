@@ -56,6 +56,7 @@ static void amp_disable(void) {}
 
 static i2s_chan_handle_t s_tx_chan;
 static bool s_i2s_enabled;
+static uint32_t s_i2s_sample_rate;
 static uint32_t s_fade_in_total_frames;
 static uint32_t s_fade_in_remaining_frames;
 static int16_t s_last_output_left;
@@ -176,14 +177,17 @@ static bool path_has_ext(const char *path, const char *ext) {
 static bool path_is_mp3(const char *path) { return path_has_ext(path, ".mp3"); }
 
 static void i2s_teardown(void) {
-  if (!s_tx_chan)
+  if (!s_tx_chan) {
+    s_i2s_sample_rate = 0;
     return;
+  }
   if (s_i2s_enabled) {
     i2s_channel_disable(s_tx_chan);
     s_i2s_enabled = false;
   }
   i2s_del_channel(s_tx_chan);
   s_tx_chan = NULL;
+  s_i2s_sample_rate = 0;
 }
 
 static esp_err_t i2s_setup(uint32_t sample_rate_hz) {
@@ -193,7 +197,8 @@ static esp_err_t i2s_setup(uint32_t sample_rate_hz) {
   }
   ESP_LOGI(TAG, "I2S setup sample rate=%" PRIu32, sample_rate_hz);
 
-  if (s_tx_chan && s_sample_rate == sample_rate_hz) {
+  if (s_tx_chan && s_i2s_sample_rate == sample_rate_hz) {
+    s_sample_rate = sample_rate_hz;
     eq_set_sample_rate(sample_rate_hz);
     return ESP_OK;
   }
@@ -253,6 +258,7 @@ static esp_err_t i2s_setup(uint32_t sample_rate_hz) {
     return err;
   }
   s_i2s_enabled = true;
+  s_i2s_sample_rate = sample_rate_hz;
 
   return ESP_OK;
 }
