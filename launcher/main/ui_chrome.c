@@ -73,6 +73,15 @@ ui_chrome_t ui_chrome_create(lv_obj_t *parent, const char *title) {
   ui_theme_style_label_accent(chrome.title_label);
   ui_theme_style_label_truncated(chrome.title_label, UI_CHROME_TITLE_W);
 
+  chrome.loading_label = lv_label_create(bar);
+  lv_label_set_text(chrome.loading_label, "...");
+  ui_theme_style_label_accent(chrome.loading_label);
+  lv_obj_set_style_text_align(chrome.loading_label, LV_TEXT_ALIGN_LEFT, 0);
+  lv_obj_set_width(chrome.loading_label, 20);
+  lv_obj_add_flag(chrome.loading_label,
+                  LV_OBJ_FLAG_HIDDEN | LV_OBJ_FLAG_IGNORE_LAYOUT);
+  lv_obj_align(chrome.loading_label, LV_ALIGN_CENTER, 34, 0);
+
   chrome.battery_label = lv_label_create(bar);
   lv_obj_set_width(chrome.battery_label, UI_CHROME_SIDE_W);
   lv_obj_set_style_text_align(chrome.battery_label, LV_TEXT_ALIGN_RIGHT, 0);
@@ -95,6 +104,16 @@ void ui_chrome_set_title(ui_chrome_t *chrome, const char *title) {
   ui_chrome_label_set(chrome->title_label, title);
 }
 
+void ui_chrome_set_loading(ui_chrome_t *chrome, bool loading) {
+  if (!chrome || !chrome->loading_label ||
+      !lv_obj_is_valid(chrome->loading_label))
+    return;
+  if (loading)
+    lv_obj_remove_flag(chrome->loading_label, LV_OBJ_FLAG_HIDDEN);
+  else
+    lv_obj_add_flag(chrome->loading_label, LV_OBJ_FLAG_HIDDEN);
+}
+
 void ui_chrome_set_music_active(bool active) {
   s_music_active = active;
   if (!s_active_music_label || !lv_obj_is_valid(s_active_music_label))
@@ -110,6 +129,7 @@ void ui_chrome_detach(ui_chrome_t *chrome) {
   if (chrome->music_label == s_active_music_label)
     s_active_music_label = NULL;
   chrome->title_label   = NULL;
+  chrome->loading_label = NULL;
   chrome->battery_label = NULL;
   chrome->music_label   = NULL;
 }

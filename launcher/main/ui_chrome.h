@@ -5,6 +5,7 @@
 
 typedef struct {
   lv_obj_t *title_label;
+  lv_obj_t *loading_label;
   lv_obj_t *battery_label;
   lv_obj_t *music_label;
 } ui_chrome_t;
@@ -16,6 +17,7 @@ lv_coord_t ui_chrome_body_top(void);
 ui_chrome_t ui_chrome_create(lv_obj_t *parent, const char *title);
 
 void ui_chrome_set_title(ui_chrome_t *chrome, const char *title);
+void ui_chrome_set_loading(ui_chrome_t *chrome, bool loading);
 void ui_chrome_set_music_active(bool active);
 
 /** Call before destroying the parent screen/widgets. */

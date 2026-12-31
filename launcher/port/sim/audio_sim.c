@@ -72,6 +72,8 @@ static bool s_track_mp3_vbr;
 static int16_t s_stereo_expand[MINIMP3_MAX_SAMPLES_PER_FRAME * 2];
 static mp3dec_t *s_mp3_dec;
 static uint8_t *s_mp3_buf;
+static uint32_t s_mp3_preroll_frames_remaining;
+static uint32_t s_mp3_preroll_samples_per_frame;
 static uint32_t s_wav_position_bytes;
 static wav_pcm_info_t s_active_wav_info;
 
@@ -853,14 +855,21 @@ static audio_sim_status_t mp3_fast_seek(FILE *f, mp3dec_t *dec,
         }
       }
       if (next_ok) {
-        if (fseek(f, cand, SEEK_SET) != 0)
+        uint32_t preroll_frames = 0;
+        long media_start = (probe && probe->valid) ? probe->media_start : 0;
+        long decode_start = mp3_probe_preroll_start(
+            f, cand, media_start, rate, smp, &preroll_frames);
+        if (fseek(f, decode_start, SEEK_SET) != 0)
           return AUDIO_SIM_FAIL;
         mp3dec_init(dec);
         *out_buf_len = 0;
-        *decoded_samples =
-            (uint64_t)target_ms *
-            (uint64_t)(probe && probe->valid ? probe->sample_rate : s_sample_rate) /
-            1000ULL;
+        uint64_t target_samples = (uint64_t)target_ms * rate / 1000ULL;
+        uint64_t preroll_samples = (uint64_t)preroll_frames * smp;
+        *decoded_samples = target_samples > preroll_samples
+                               ? target_samples - preroll_samples
+                               : 0;
+        s_mp3_preroll_frames_remaining = preroll_frames;
+        s_mp3_preroll_samples_per_frame = smp;
         audio_set_position(target_ms);
         return AUDIO_SIM_OK;
       }
@@ -885,6 +894,8 @@ static void mp3_apply_seek_position(FILE *f, uint32_t target,
                                     uint64_t *decoded_samples, bool *out_eof) {
   size_t skip_len = 0;
   *out_eof = false;
+  s_mp3_preroll_frames_remaining = 0;
+  s_mp3_preroll_samples_per_frame = 0;
   if (mp3_fast_seek(f, s_mp3_dec, target, file_size, unread, &skip_len,
                     decoded_samples, probe) != AUDIO_SIM_OK) {
     platform_log(PLATFORM_LOG_WARN, TAG,
@@ -913,6 +924,8 @@ static audio_sim_status_t stream_mp3_body(FILE *f, long file_size,
   bool rate_set = false;
   bool got_audio_frame = false;
   bool eof_reached = false;
+  s_mp3_preroll_frames_remaining = 0;
+  s_mp3_preroll_samples_per_frame = 0;
 
   long stream_start = (probe && probe->valid) ? probe->first_frame : 0;
   if (fseek(f, stream_start, SEEK_SET) != 0)
@@ -977,6 +990,14 @@ static audio_sim_status_t stream_mp3_body(FILE *f, long file_size,
     memmove(s_mp3_buf, s_mp3_buf + info.frame_bytes,
             buf_len - (size_t)info.frame_bytes);
     buf_len -= (size_t)info.frame_bytes;
+
+    /* Warm decoder history with muted frames before audible output resumes. */
+    if (s_mp3_preroll_frames_remaining != 0) {
+      if (s_mp3_preroll_samples_per_frame != 0)
+        decoded_samples += s_mp3_preroll_samples_per_frame;
+      s_mp3_preroll_frames_remaining--;
+      continue;
+    }
 
     if (!mp3_frame_info_valid(&info, samples))
       continue;

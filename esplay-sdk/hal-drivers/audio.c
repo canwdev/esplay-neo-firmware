@@ -25,6 +25,13 @@ static const char *TAG = "audio";
 
 #define AUDIO_TASK_STACK_BYTES   28672
 #define AUDIO_TASK_PRIORITY      5
+#define AUDIO_I2S_DMA_DESC_NUM   8u
+#define AUDIO_I2S_DMA_FRAME_NUM  512u
+#define AUDIO_I2S_FRAME_BYTES    4u
+#define AUDIO_I2S_DMA_RING_BYTES \
+  (AUDIO_I2S_DMA_DESC_NUM * AUDIO_I2S_DMA_FRAME_NUM * AUDIO_I2S_FRAME_BYTES)
+#define AUDIO_EDGE_FADE_MS       10u
+#define AUDIO_EDGE_FADE_MAX_FRAMES 1024u
 
 #if CONFIG_AUDIO_AMP_GPIO >= 0
 static void amp_gpio_configure(void) {
@@ -49,6 +56,11 @@ static void amp_disable(void) {}
 
 static i2s_chan_handle_t s_tx_chan;
 static bool s_i2s_enabled;
+static uint32_t s_fade_in_total_frames;
+static uint32_t s_fade_in_remaining_frames;
+static int16_t s_last_output_left;
+static int16_t s_last_output_right;
+static int16_t s_edge_fade_buf[AUDIO_EDGE_FADE_MAX_FRAMES * 2];
 
 static volatile bool s_stop_requested;
 static volatile bool s_playing;
@@ -77,6 +89,8 @@ static int16_t s_silence_buf[2048];
 static uint8_t s_wav_raw[4096];
 static mp3dec_t *s_mp3_dec;
 static uint8_t *s_mp3_buf;
+static uint32_t s_mp3_preroll_frames_remaining;
+static uint32_t s_mp3_preroll_samples_per_frame;
 
 static uint32_t s_position_ms;
 static uint32_t s_duration_ms;
@@ -102,6 +116,7 @@ typedef struct {
 static wav_pcm_info_t s_active_wi;
 
 static bool audio_wait_while_paused(void);
+static void audio_output_fade_and_drain(void);
 
 static uint16_t read_u16_le(const uint8_t *p) {
   return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
@@ -190,8 +205,8 @@ static esp_err_t i2s_setup(uint32_t sample_rate_hz) {
 
   i2s_chan_config_t chan_cfg =
       I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
-  chan_cfg.dma_desc_num = 8;
-  chan_cfg.dma_frame_num = 512;
+  chan_cfg.dma_desc_num = AUDIO_I2S_DMA_DESC_NUM;
+  chan_cfg.dma_frame_num = AUDIO_I2S_DMA_FRAME_NUM;
   /* Never loop the last DMA buffer forever on an underrun; emit silence. */
   chan_cfg.auto_clear_after_cb = true;
 
@@ -242,9 +257,20 @@ static esp_err_t i2s_setup(uint32_t sample_rate_hz) {
   return ESP_OK;
 }
 
-static esp_err_t i2s_write_pcm(const int16_t *samples, size_t sample_count) {
+static esp_err_t i2s_write_pcm(int16_t *samples, size_t sample_count) {
   if (!s_tx_chan || sample_count == 0)
     return ESP_OK;
+
+  /* Fade in after a track/seek restart so the first nonzero PCM sample does
+   * not step abruptly from the prefilled DMA silence. */
+  for (size_t i = 0; i + 1 < sample_count && s_fade_in_remaining_frames;
+       i += 2) {
+    uint32_t elapsed = s_fade_in_total_frames - s_fade_in_remaining_frames + 1;
+    uint32_t gain = (elapsed * 32768u) / s_fade_in_total_frames;
+    samples[i] = apply_volume_gain(samples[i], gain);
+    samples[i + 1] = apply_volume_gain(samples[i + 1], gain);
+    s_fade_in_remaining_frames--;
+  }
 
   const uint8_t *ptr = (const uint8_t *)samples;
   size_t bytes = sample_count * sizeof(int16_t);
@@ -266,6 +292,13 @@ static esp_err_t i2s_write_pcm(const int16_t *samples, size_t sample_count) {
     if (nwritten == 0)
       break;
     written_total += nwritten;
+    size_t aligned_end = written_total & ~(size_t)(AUDIO_I2S_FRAME_BYTES - 1u);
+    if (aligned_end >= AUDIO_I2S_FRAME_BYTES) {
+      const int16_t *last = (const int16_t *)(ptr + aligned_end -
+                                               AUDIO_I2S_FRAME_BYTES);
+      s_last_output_left = last[0];
+      s_last_output_right = last[1];
+    }
   }
 
   return ESP_OK;
@@ -356,9 +389,13 @@ static uint32_t audio_seek_target_ms(const audio_seek_req_t *seek,
   return (uint32_t)target;
 }
 
-static void audio_output_stop(void) {
-  amp_disable();
-  i2s_teardown();
+static void audio_arm_fade_in(uint32_t sample_rate_hz) {
+  s_fade_in_total_frames = sample_rate_hz * AUDIO_EDGE_FADE_MS / 1000u;
+  if (s_fade_in_total_frames == 0)
+    s_fade_in_total_frames = 1;
+  if (s_fade_in_total_frames > AUDIO_EDGE_FADE_MAX_FRAMES)
+    s_fade_in_total_frames = AUDIO_EDGE_FADE_MAX_FRAMES;
+  s_fade_in_remaining_frames = s_fade_in_total_frames;
 }
 
 static esp_err_t audio_output_restart_after_seek(uint32_t sample_rate_hz) {
@@ -373,6 +410,7 @@ static esp_err_t audio_output_restart_after_seek(uint32_t sample_rate_hz) {
     i2s_channel_write(s_tx_chan, s_silence_buf, sizeof(s_silence_buf), &nw,
                       50);
   }
+  audio_arm_fade_in(sample_rate_hz);
   if (!s_paused)
     amp_enable();
   return ESP_OK;
@@ -531,7 +569,9 @@ static esp_err_t stream_wav_body(FILE *f, const wav_pcm_info_t *info) {
     bool paused_wait = audio_wait_while_paused();
     audio_seek_req_t seek;
     if (audio_take_seek(&seek)) {
-      audio_output_stop();
+      /* Keep AMP and I2S running during scrub. Fade queued PCM to silence
+       * instead of power-cycling the amplifier, which itself can click. */
+      audio_output_fade_and_drain();
       uint32_t target = audio_seek_target_ms(&seek, s_duration_ms);
       ESP_LOGI(TAG, "seek target=%" PRIu32 "ms wav", target);
       wav_apply_seek_ms(f, info, target);
@@ -550,9 +590,7 @@ static esp_err_t stream_wav_body(FILE *f, const wav_pcm_info_t *info) {
       }
       if (audio_should_abort())
         break;
-      esp_err_t seek_err = audio_output_restart_after_seek(info->sample_rate);
-      if (seek_err != ESP_OK)
-        return seek_err;
+      audio_arm_fade_in(info->sample_rate);
       continue;
     }
     if (paused_wait)
@@ -747,14 +785,21 @@ static esp_err_t mp3_fast_seek(FILE *f, mp3dec_t *dec, uint32_t target_ms,
         }
       }
       if (next_ok) {
-        if (fseek(f, cand, SEEK_SET) != 0)
+        uint32_t preroll_frames = 0;
+        long media_start = (probe && probe->valid) ? probe->media_start : 0;
+        long decode_start = mp3_probe_preroll_start(
+            f, cand, media_start, rate, smp, &preroll_frames);
+        if (fseek(f, decode_start, SEEK_SET) != 0)
           return ESP_FAIL;
         mp3dec_init(dec);
         *out_buf_len = 0;
-        *decoded_samples =
-            (uint64_t)target_ms *
-            (uint64_t)(probe && probe->valid ? probe->sample_rate : s_sample_rate) /
-            1000ULL;
+        uint64_t target_samples = (uint64_t)target_ms * rate / 1000ULL;
+        uint64_t preroll_samples = (uint64_t)preroll_frames * smp;
+        *decoded_samples = target_samples > preroll_samples
+                               ? target_samples - preroll_samples
+                               : 0;
+        s_mp3_preroll_frames_remaining = preroll_frames;
+        s_mp3_preroll_samples_per_frame = smp;
         s_position_ms = target_ms;
         return ESP_OK;
       }
@@ -782,6 +827,8 @@ static void mp3_apply_seek_position(FILE *f, uint32_t target, long file_size,
                                     bool *out_eof) {
   size_t skip_len = 0;
   *out_eof = false;
+  s_mp3_preroll_frames_remaining = 0;
+  s_mp3_preroll_samples_per_frame = 0;
   if (mp3_fast_seek(f, s_mp3_dec, target, file_size, unread, &skip_len,
                     decoded_samples, probe) != ESP_OK) {
     ESP_LOGW(TAG, "fast seek miss target=%" PRIu32 "ms", target);
@@ -814,6 +861,8 @@ static esp_err_t stream_mp3_body(FILE *f, long file_size,
   bool     rate_set        = false;
   bool     got_audio_frame = false;
   bool     eof_reached     = false;
+  s_mp3_preroll_frames_remaining = 0;
+  s_mp3_preroll_samples_per_frame = 0;
 
   /* Decode from the first MPEG frame (including Info/Xing) so the decoder
    * starts with clean bit-reservoir state; seek offsets still use media_start. */
@@ -826,7 +875,9 @@ static esp_err_t stream_mp3_body(FILE *f, long file_size,
     bool paused_wait = audio_wait_while_paused();
     audio_seek_req_t seek;
     if (audio_take_seek(&seek)) {
-      audio_output_stop();
+      /* Keep AMP and I2S running during scrub. Fade queued PCM to silence
+       * instead of power-cycling the amplifier, which itself can click. */
+      audio_output_fade_and_drain();
       uint32_t target = audio_seek_target_ms(&seek, s_duration_ms);
       ESP_LOGI(TAG,
                "seek target=%" PRIu32 "ms probe=%d vbr=%d toc=%d",
@@ -858,12 +909,8 @@ static esp_err_t stream_mp3_body(FILE *f, long file_size,
       }
       if (audio_should_abort())
         break;
-      if (!eof_reached) {
-        esp_err_t restart_err =
-            audio_output_restart_after_seek(s_sample_rate);
-        if (restart_err != ESP_OK)
-          return restart_err;
-      }
+      if (!eof_reached)
+        audio_arm_fade_in(s_sample_rate);
       continue;
     }
     if (paused_wait)
@@ -909,6 +956,15 @@ static esp_err_t stream_mp3_body(FILE *f, long file_size,
     }
 
     rd += (size_t)info.frame_bytes;
+
+    /* Decode (but do not play) frames before the target to rebuild Layer III
+     * reservoir/filter history. Count frames even if PCM is not ready yet. */
+    if (s_mp3_preroll_frames_remaining != 0) {
+      if (s_mp3_preroll_samples_per_frame != 0)
+        decoded_samples += s_mp3_preroll_samples_per_frame;
+      s_mp3_preroll_frames_remaining--;
+      continue;
+    }
 
     if (!mp3_frame_info_valid(&info, samples))
       continue;
@@ -1074,16 +1130,78 @@ static char *audio_take_pending(uint32_t *out_gen) {
   return path;
 }
 
-static void audio_output_drain_natural(void) {
-  if (!s_tx_chan || !s_i2s_enabled || audio_should_abort())
-    return;
-  /* Let the final queued audio play out into silence before shutting down
-   * I2S, avoiding an abrupt cut/click at natural track end. */
-  for (int i = 0; i < 4 && s_tx_chan && !audio_should_abort(); i++) {
-    size_t nw = 0;
-    i2s_channel_write(s_tx_chan, s_silence_buf, sizeof(s_silence_buf), &nw,
-                      100);
+static bool audio_has_pending_track(void) {
+  if (!s_req_mutex)
+    return false;
+  xSemaphoreTake(s_req_mutex, portMAX_DELAY);
+  bool pending = s_pending_path != NULL;
+  xSemaphoreGive(s_req_mutex);
+  return pending;
+}
+
+static bool audio_wait_for_pending_track(uint32_t wait_ms) {
+  uint32_t elapsed = 0;
+  while (elapsed < wait_ms) {
+    if (audio_has_pending_track())
+      return true;
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10));
+    elapsed += 10;
   }
+  return audio_has_pending_track();
+}
+
+static bool audio_i2s_write_all_uninterruptible(const void *data, size_t bytes) {
+  const uint8_t *ptr = (const uint8_t *)data;
+  size_t written = 0;
+  while (written < bytes && s_tx_chan && s_i2s_enabled) {
+    size_t nwritten = 0;
+    esp_err_t err = i2s_channel_write(s_tx_chan, ptr + written, bytes - written,
+                                      &nwritten, 100);
+    if (err != ESP_OK || nwritten == 0) {
+      ESP_LOGW(TAG, "transition drain write failed: %s (%u/%u bytes)",
+               esp_err_to_name(err), (unsigned)written, (unsigned)bytes);
+      return false;
+    }
+    written += nwritten;
+  }
+  return written == bytes;
+}
+
+static void audio_output_fade_and_drain(void) {
+  if (!s_tx_chan || !s_i2s_enabled)
+    return;
+
+  /* The current DMA queue may still contain nonzero PCM when a track is
+   * stopped. Append a short ramp from its last submitted stereo sample. */
+  uint32_t frames = s_sample_rate * AUDIO_EDGE_FADE_MS / 1000u;
+  if (frames == 0)
+    frames = 1;
+  if (frames > AUDIO_EDGE_FADE_MAX_FRAMES)
+    frames = AUDIO_EDGE_FADE_MAX_FRAMES;
+  for (uint32_t i = 0; i < frames; i++) {
+    uint32_t gain = frames > 1
+                        ? ((frames - 1u - i) * 32768u) / (frames - 1u)
+                        : 0;
+    s_edge_fade_buf[i * 2] = apply_volume_gain(s_last_output_left, gain);
+    s_edge_fade_buf[i * 2 + 1] = apply_volume_gain(s_last_output_right, gain);
+  }
+  (void)audio_i2s_write_all_uninterruptible(s_edge_fade_buf,
+                                             frames * AUDIO_I2S_FRAME_BYTES);
+
+  /* Append a complete DMA-ring worth of silence. Writes block for freed DMA
+   * descriptors, so old audio and the fade are consumed before output resumes
+   * or the channel is eventually powered down. */
+  size_t remaining = AUDIO_I2S_DMA_RING_BYTES;
+  while (remaining > 0 && s_tx_chan && s_i2s_enabled) {
+    size_t chunk = remaining < sizeof(s_silence_buf)
+                       ? remaining
+                       : sizeof(s_silence_buf);
+    if (!audio_i2s_write_all_uninterruptible(s_silence_buf, chunk))
+      break;
+    remaining -= chunk;
+  }
+  s_last_output_left = 0;
+  s_last_output_right = 0;
 }
 
 static void audio_task_main(void *arg) {
@@ -1135,13 +1253,22 @@ static void audio_task_main(void *arg) {
       ESP_LOGE(TAG, "Playback failed: %s", esp_err_to_name(err));
     fclose(f);
 
-    if (!audio_should_abort())
-      audio_output_drain_natural();
+    audio_output_fade_and_drain();
 
-    amp_disable();
-    i2s_teardown();
+    bool natural_end = !audio_should_abort();
     s_playing = false;
     s_paused = false;
+
+    /* Keep the powered, silent output alive across a manual/automatic track
+     * change. Natural end detection runs from the UI timer, so give it a brief
+     * window to enqueue the next track before powering the AMP down. */
+    bool switching = audio_has_pending_track();
+    if (!switching && natural_end)
+      switching = audio_wait_for_pending_track(200);
+    if (!switching) {
+      amp_disable();
+      i2s_teardown();
+    }
   }
 }
 

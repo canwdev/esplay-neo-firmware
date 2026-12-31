@@ -953,3 +953,9 @@ void audio_ui_set_eq(audio_ui_t *ui, const char *name) {
     return;
   audio_ui_label_set(ui->eq_label, name);
 }
+
+void audio_ui_set_loading(audio_ui_t *ui, bool loading) {
+  if (!ui)
+    return;
+  ui_chrome_set_loading(&ui->chrome, loading);
+}

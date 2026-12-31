@@ -13,6 +13,7 @@
  * - falls back to CBR duration from the first frame when no VBR header exists. */
 
 #define MP3_PROBE_FRAME_BUF 2048
+#define MP3_PROBE_SEEK_PREROLL_FRAMES 12u
 
 typedef struct {
   long     first_frame;      /* first MPEG frame (may be an Info/Xing frame) */
@@ -247,6 +248,49 @@ static bool mp3_probe_file(FILE *f, long file_size, mp3_probe_t *out) {
     return false;
   out->valid = true;
   return true;
+}
+
+/* Find a nearby frame boundary before frame_pos so the decoder can rebuild
+ * Layer III bit-reservoir and synthesis-filter history after a random seek. */
+static long mp3_probe_preroll_start(FILE *f, long frame_pos, long media_start,
+                                    uint32_t sample_rate,
+                                    uint32_t samples_per_frame,
+                                    uint32_t *out_frames) {
+  if (out_frames)
+    *out_frames = 0;
+  if (!f || frame_pos <= media_start)
+    return frame_pos;
+
+  long pos = frame_pos;
+  uint32_t frames = 0;
+  uint8_t scan[MP3_PROBE_FRAME_BUF];
+  while (frames < MP3_PROBE_SEEK_PREROLL_FRAMES) {
+    long start = pos - (long)sizeof(scan);
+    if (start < media_start)
+      start = media_start;
+    long span = pos - start;
+    if (span < 4 || fseek(f, start, SEEK_SET) != 0)
+      break;
+
+    size_t n = fread(scan, 1, (size_t)span, f);
+    long previous = -1;
+    for (size_t i = 0; i + 4 <= n; i++) {
+      uint32_t frame_bytes = 0, samples = 0, rate = 0, kbps = 0;
+      if (!mp3_probe_header_valid(scan + i, &frame_bytes, &samples, &rate,
+                                  &kbps, NULL))
+        continue;
+      if (start + (long)i + (long)frame_bytes == pos &&
+          rate == sample_rate && samples == samples_per_frame)
+        previous = start + (long)i;
+    }
+    if (previous < 0)
+      break;
+    pos = previous;
+    frames++;
+  }
+  if (out_frames)
+    *out_frames = frames;
+  return pos;
 }
 
 static long mp3_probe_offset_for_ms(const mp3_probe_t *p, uint32_t target_ms) {

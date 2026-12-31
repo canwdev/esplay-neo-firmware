@@ -413,6 +413,11 @@ static void preview_audio_meta_cancel(void) {
   platform_mutex_unlock(mutex);
 }
 
+static void preview_audio_meta_set_loading(bool loading) {
+  if (s_active)
+    audio_ui_set_loading(&s_ui, loading);
+}
+
 static void preview_audio_meta_request(const char *path) {
   if (!path || path[0] == '\0') {
     preview_audio_meta_cancel();
@@ -443,8 +448,13 @@ static void preview_audio_meta_maybe_request(void) {
     return;
   }
   s_meta_track_requested = true;
+  preview_audio_meta_set_loading(true);
   PREVIEW_AUDIO_LOGI("metadata request: %s", s_current_path);
   preview_audio_meta_request(s_current_path);
+  if (!s_meta_worker_started) {
+    s_meta_track_requested = false;
+    preview_audio_meta_set_loading(false);
+  }
 }
 
 static void preview_audio_meta_screen_gate(void) {
@@ -454,6 +464,7 @@ static void preview_audio_meta_screen_gate(void) {
     if (s_meta_track_requested) {
       preview_audio_meta_cancel();
       s_meta_track_requested = false;
+      preview_audio_meta_set_loading(false);
       PREVIEW_AUDIO_LOGI("metadata deferred (screen off): %s", s_current_path);
     }
     return;
@@ -494,6 +505,7 @@ static void preview_audio_meta_consume_result(void) {
   if (!ui_settings_music_metadata_enabled() || ui_backlight_is_off()) {
     preview_audio_meta_result_free(res);
     s_meta_track_requested = false;
+    preview_audio_meta_set_loading(false);
     return;
   }
 
@@ -522,6 +534,7 @@ static void preview_audio_meta_consume_result(void) {
   s_last_ti_valid = false;
   s_meta_track_loaded = true;
   s_meta_track_requested = false;
+  preview_audio_meta_set_loading(false);
   if (s_active)
     preview_audio_update_ui(true);
   preview_audio_meta_result_free(res);
@@ -538,6 +551,7 @@ static void preview_audio_meta_apply_setting(void) {
   s_last_ti_valid = false;
   s_meta_track_loaded = false;
   s_meta_track_requested = false;
+  preview_audio_meta_set_loading(false);
   if (!enabled)
     preview_audio_meta_cancel();
   preview_audio_meta_set_fallback(s_current_path);
@@ -719,6 +733,7 @@ static void preview_audio_start_track(const char *path) {
   s_meta_track_enabled = meta_enabled;
   s_meta_track_loaded = false;
   s_meta_track_requested = false;
+  preview_audio_meta_set_loading(false);
 
   audio_ui_set_title(&s_ui, fm_base_name(path));
   preview_audio_meta_set_fallback(path);
@@ -816,6 +831,7 @@ static void preview_audio_reset_session_state(void) {
   s_meta_track_enabled = false;
   s_meta_track_loaded = false;
   s_meta_track_requested = false;
+  preview_audio_meta_set_loading(false);
   audio_playlist_free(&s_pl);
   audio_ui_close(&s_ui);
   preview_audio_release_cover();

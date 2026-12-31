@@ -128,6 +128,9 @@ void audio_ui_set_mode(audio_ui_t *ui, play_mode_t mode);
 /** Update the EQ label when the preset changes. */
 void audio_ui_set_eq(audio_ui_t *ui, const char *name);
 
+/** Show/hide the top-bar metadata loading marker. */
+void audio_ui_set_loading(audio_ui_t *ui, bool loading);
+
 #ifdef __cplusplus
 }
 #endif
