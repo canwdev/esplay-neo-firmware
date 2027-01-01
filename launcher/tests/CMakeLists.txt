@@ -11,12 +11,14 @@ add_executable(preview_audio_lyrics_test
   ../main/preview/preview_audio/preview_audio_lrc.c
   ../main/text/text_encoding.c
   ../main/natural_sort.c
+  ../../esplay-sdk/hal-drivers/id3.c
 )
 target_include_directories(preview_audio_lyrics_test PRIVATE
   ../main/preview/preview_audio
   ../main
   ../main/text
   ../hal
+  ../../esplay-sdk/hal-drivers/include
 )
 if(MSVC)
   target_compile_options(preview_audio_lyrics_test PRIVATE /utf-8)

@@ -269,13 +269,26 @@ void battery_level_init() {
   };
   gpio_config(&power_io_cfg);
 
-  gpio_config_t input_io_cfg = {
-      .pin_bit_mask = (1ULL << USB_PLUG_PIN) | (1ULL << CHRG_STATE_PIN),
+  /* USB detect is active-high and already biased by the external VBUS
+   * divider/pulldown. Keep the internal pull-up off: it raises the unplugged
+   * level near the logic threshold and causes intermittent false "plugged"
+   * readings (and false dark-screen wakes). */
+  gpio_config_t usb_io_cfg = {
+      .pin_bit_mask = (1ULL << USB_PLUG_PIN),
+      .mode = GPIO_MODE_INPUT,
+      .pull_up_en = 0,
+      .pull_down_en = 0,
+  };
+  gpio_config(&usb_io_cfg);
+
+  /* CHRG is an active-low open-drain charger output and needs a pull-up. */
+  gpio_config_t chrg_io_cfg = {
+      .pin_bit_mask = (1ULL << CHRG_STATE_PIN),
       .mode = GPIO_MODE_INPUT,
       .pull_up_en = 1,
       .pull_down_en = 0,
   };
-  gpio_config(&input_io_cfg);
+  gpio_config(&chrg_io_cfg);
 
   // 2. ADC Oneshot Unit Init
   adc_oneshot_unit_init_cfg_t init_config1 = {

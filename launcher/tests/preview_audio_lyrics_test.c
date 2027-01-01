@@ -2,6 +2,7 @@
 #include "platform_log.h"
 #include "text_encoding.h"
 #include "natural_sort.h"
+#include "id3.h"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -14,6 +15,91 @@ void platform_log(int level, const char *tag, const char *fmt, ...) {
   (void)level;
   (void)tag;
   (void)fmt;
+}
+
+static size_t append_utf16le(char *dst, size_t off, size_t cap,
+                             const char *text) {
+  if (off + 2 <= cap) {
+    dst[off++] = (char)0xFF;
+    dst[off++] = (char)0xFE;
+  }
+  for (; *text && off + 2 <= cap; text++) {
+    dst[off++] = *text;
+    dst[off++] = 0;
+  }
+  return off;
+}
+
+static size_t append_frame(uint8_t *dst, size_t off, const char *id,
+                           const uint8_t *body, size_t body_len) {
+  memcpy(dst + off, id, 4);
+  dst[off + 4] = (uint8_t)(body_len >> 24);
+  dst[off + 5] = (uint8_t)(body_len >> 16);
+  dst[off + 6] = (uint8_t)(body_len >> 8);
+  dst[off + 7] = (uint8_t)body_len;
+  dst[off + 8] = 0;
+  dst[off + 9] = 0;
+  memcpy(dst + off + 10, body, body_len);
+  return off + 10 + body_len;
+}
+
+static void test_id3_txxx_lyrics_preferred(void) {
+  static uint8_t file[4096];
+  static uint8_t body[1024];
+  size_t tag_body = 0;
+  const size_t tag_size_off = 6;
+
+  memset(file, 0, sizeof(file));
+  memcpy(file, "ID3", 3);
+  file[3] = 3;
+  file[4] = 0;
+  file[5] = 0;
+  size_t off = 10;
+
+  /* TXXX:UNSYNCED LYRICS with clean LRC. */
+  size_t b = 0;
+  body[b++] = 1; /* UTF-16 with BOM */
+  b = append_utf16le((char *)body, b, sizeof(body), "UNSYNCED LYRICS");
+  b += 2; /* descriptor terminator */
+  b = append_utf16le((char *)body, b, sizeof(body),
+                     "[00:01.00]first\n[00:02.00]second\n");
+  off = append_frame(file, off, "TXXX", body, b);
+  tag_body = off - 10;
+
+  /* Word-timestamped USLT should not override the clean TXXX LRC. */
+  b = 0;
+  body[b++] = 1;
+  body[b++] = 'X';
+  body[b++] = 'X';
+  body[b++] = 'X';
+  body[b++] = 0xFF;
+  body[b++] = 0xFE;
+  body[b++] = 0;
+  body[b++] = 0;
+  b = append_utf16le((char *)body, b, sizeof(body),
+                     "[00:01.00]f[00:01.50]irst\n");
+  off = append_frame(file, off, "USLT", body, b);
+  tag_body = off - 10;
+
+  /* Write synchsafe tag size into the header. */
+  file[tag_size_off] = (uint8_t)((tag_body >> 21) & 0x7F);
+  file[tag_size_off + 1] = (uint8_t)((tag_body >> 14) & 0x7F);
+  file[tag_size_off + 2] = (uint8_t)((tag_body >> 7) & 0x7F);
+  file[tag_size_off + 3] = (uint8_t)(tag_body & 0x7F);
+
+  const char *path = "preview_audio_id3_test.mp3";
+  FILE *fp = fopen(path, "wb");
+  assert(fp != NULL);
+  assert(fwrite(file, 1, off, fp) == off);
+  fclose(fp);
+
+  mp3_tags_t tags;
+  bool ok = mp3_read_tags(path, &tags);
+  remove(path);
+  assert(ok);
+  assert(strcmp(tags.lyrics,
+                "[00:01.00]first\n[00:02.00]second\n") == 0);
+  mp3_tags_release(&tags);
 }
 
 static void test_natural_filename_order(void) {
@@ -212,6 +298,7 @@ static void test_vtt_drops_empty_and_untimed_text(void) {
 }
 
 int main(void) {
+  test_id3_txxx_lyrics_preferred();
   test_natural_filename_order();
   test_text_encoding_detect_and_convert();
   test_lrc_timestamps_offset_repeat_and_sort();
