@@ -31,6 +31,7 @@ static volatile bool input_task_is_running = false;
 static volatile input_gamepad_state gamepad_state;
 static uint8_t debounce_history[GAMEPAD_INPUT_MAX];
 static volatile bool input_gamepad_initialized = false;
+static volatile uint32_t s_poll_period_ms = 10;
 static SemaphoreHandle_t xSemaphore = NULL;
 
 /**
@@ -145,11 +146,20 @@ static void input_task(void *arg) {
       xSemaphoreGive(xSemaphore);
     }
 
-    vTaskDelay(pdMS_TO_TICKS(10));
+    uint32_t poll_ms = s_poll_period_ms;
+    vTaskDelay(pdMS_TO_TICKS(poll_ms));
   }
 
   input_gamepad_initialized = false;
   vTaskDelete(NULL);
+}
+
+void gamepad_set_poll_period_ms(uint32_t period_ms) {
+  if (period_ms < 10)
+    period_ms = 10;
+  if (period_ms > 120)
+    period_ms = 120;
+  s_poll_period_ms = period_ms;
 }
 
 void gamepad_read(input_gamepad_state *out_state) {

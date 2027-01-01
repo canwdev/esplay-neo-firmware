@@ -1261,6 +1261,8 @@ bool audio_is_paused(void) {
   return paused;
 }
 
+void audio_set_screen_off(bool screen_off) { (void)screen_off; }
+
 void audio_seek_seconds(int delta) {
   if (!audio_is_playing() || delta == 0)
     return;

@@ -32,3 +32,7 @@ void hal_audio_set_eq_preset(int preset) {
 int hal_audio_get_eq_preset(void) {
   return audio_get_eq_preset();
 }
+
+void hal_audio_set_screen_off(bool screen_off) {
+  audio_set_screen_off(screen_off);
+}

@@ -58,3 +58,21 @@ void platform_mutex_destroy(void *mutex) {
   if (mutex)
     vSemaphoreDelete((SemaphoreHandle_t)mutex);
 }
+
+void *platform_event_create(void) {
+  return (void *)xSemaphoreCreateBinary();
+}
+
+void platform_event_signal(void *event) {
+  if (event)
+    xSemaphoreGive((SemaphoreHandle_t)event);
+}
+
+bool platform_event_wait(void *event, uint32_t timeout_ms) {
+  if (!event)
+    return false;
+  TickType_t timeout = timeout_ms == UINT32_MAX
+                          ? portMAX_DELAY
+                          : pdMS_TO_TICKS(timeout_ms);
+  return xSemaphoreTake((SemaphoreHandle_t)event, timeout) == pdTRUE;
+}

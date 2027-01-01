@@ -23,11 +23,13 @@ static bool input_battery_initialized = false;
 static float adc_value = 0.0f;
 static volatile float forced_adc_value = 0.0f;
 static volatile bool battery_monitor_enabled = true;
+static volatile bool s_screen_off = false;
 
 static battery_state s_cached_battery;
 static TickType_t s_cached_tick;
 static volatile bool s_cached_valid = false;
 static SemaphoreHandle_t s_battery_lock = NULL;
+static TaskHandle_t s_battery_monitor_task = NULL;
 
 /* Debounced/latched charger status. The Li-ion charger can drop back from
  * FULL_CHARGED to CHARGING for a while when the device load keeps the cell
@@ -246,7 +248,9 @@ static void battery_monitor_task(void *pvParameters) {
       led = false;
     }
     system_led_set(led ? 1 : 0);
-    vTaskDelay(pdMS_TO_TICKS(50));
+    uint32_t poll_ms = s_screen_off ? (s_usb_present ? 1000u : 5000u)
+                                    : 1000u;
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(poll_ms));
   }
 }
 
@@ -305,7 +309,7 @@ void battery_level_init() {
 
   input_battery_initialized = true;
   xTaskCreatePinnedToCore(&battery_monitor_task, "bat_task", 3072, NULL, 5,
-                          NULL, 1);
+                          &s_battery_monitor_task, 1);
 }
 
 void battery_level_read(battery_state *out_state) {
@@ -386,6 +390,14 @@ void battery_level_read(battery_state *out_state) {
 }
 
 void battery_level_force_voltage(float volts) { forced_adc_value = volts; }
+
+void battery_monitor_screen_off_set(bool screen_off) {
+  if (s_screen_off == screen_off)
+    return;
+  s_screen_off = screen_off;
+  if (s_battery_monitor_task)
+    xTaskNotifyGive(s_battery_monitor_task);
+}
 
 void battery_monitor_enabled_set(int value) {
   battery_monitor_enabled = (bool)value;

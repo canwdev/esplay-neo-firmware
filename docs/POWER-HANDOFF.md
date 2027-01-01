@@ -131,3 +131,47 @@ idf.py -C launcher -p COM6 app-flash
 cd D:\Projects\dev-hardware\esplay-neo-firmware\launcher\sim
 cmake --build build --config Release --target launcher_sim
 ```
+
+## 6. 省电优化待办与当前进度
+
+### 6.1 暂停音乐与功放现状
+
+- 外放功放在按下暂停时已由 `audio_pause()` 关闭（`AMP_SHDN = GPIO4` 拉低）。
+- 短暂停继续以静音喂 I2S，避免耳机路径噪声；暂停 30 秒，或真熄屏暂停 15 秒后，音频任务在安全点淡出/排空并 teardown I2S（释放 APLL），关闭音频文件并阻塞等待恢复。
+- 恢复时重开文件，WAV 按字节位置定位、MP3 按保存的时间 fast-seek 并重建 I2S 淡入；MP3 定位是近似帧级恢复，需真机听测确认无明显跳音。
+
+### 6.2 当前省电调度
+
+- LVGL tick 使用 `lv_tick_set_cb()` 读取系统时间，不再使用 10ms 周期 `esp_timer` 中断。
+- 游戏手柄底层轮询随状态调整：亮屏 10ms、半熄屏 50ms、真熄屏 120ms；主循环同步采用 20/50/120ms 节拍。
+- 真熄屏时主循环跳过 `lv_timer_handler()`，因此停止 LVGL 渲染/动画/UI 定时器；输入与音频会话仍以低频节拍处理，保障唤醒及自动切歌。
+- 电池监控亮屏每秒运行，真熄屏未插电时每 5 秒运行、USB 在位时每秒运行。
+- `audio_meta` worker 使用事件量同步，无请求或等待亮屏时阻塞，不再 20ms 空轮询。
+- ILI9341 真熄屏进入 Display Off + Sleep In；DFS 上限 160MHz、下限 80MHz。屏幕亮着或半熄屏时持有 `ESP_PM_NO_LIGHT_SLEEP`，只有真熄屏才允许 Tickless Idle 自动 light sleep，避免可见背光期间睡眠导致闪烁。
+
+### 6.3 优先级待办
+
+- **P0-1 真熄屏关闭 ILI9341 显示并进入 Sleep In**（已实现，待真机验证）
+  - `esplay-sdk/hal-drivers/lcd.c` / `include/lcd.h` 新增 `lcd_set_power(bool)`：关屏时执行 Display Off + `SLPIN 0x10`；唤醒时执行 `SLPOUT 0x11` 并等待 120ms 后 Display On。背光设为 0 时停止 LEDC 输出，LEDC 优先使用 `RC_FAST` 8-bit，降低 DFS 对 PWM 的影响。
+  - `launcher/hal/hal_display.h`、`launcher/port/esp32/hal_display_esp.c` 增加电源控制 HAL；`ui_backlight.c` 真熄屏时先关背光再让面板睡眠，唤醒时先等待面板恢复、再亮背光并 invalidate 全屏，避免白闪/显示旧帧。半熄屏状态不进入面板睡眠。
+  - `launcher/port/sim/hal_display_sdl.c` 提供空实现，保持跨平台接口一致。
+  - 验证：ESP-IDF `idf.py -C launcher build` 通过；模拟器构建通过；`docs/verify_sim.py` 与 `docs/verify_power.py` 均 PASS。尚需真机观察熄屏/唤醒画面与亮屏过程是否稳定。
+- **P0-2 消灭高频空转与无效周期中断**（已实现）
+  - `lv_tick_set_cb()` 取代周期 esp_timer；元数据 worker 改事件阻塞；手柄与电池监控按屏幕状态动态降频。
+- **P0-3 真熄屏冻结 LVGL 刷新与 UI 定时器**（已实现）
+  - 真熄屏不再调用 `lv_timer_handler()`；暗屏输入/插电/音频会话由 120ms 主循环节拍处理；唤醒路径恢复 LVGL 并 invalidate 全屏。
+- **P1-1 开启 `CONFIG_PM_ENABLE` 与 DFS**（已实现）
+  - `sdkconfig.defaults` 启用 PM；运行时配置 max 160MHz / min 80MHz；图像解码期间申请 CPU_FREQ_MAX 锁。
+- **P1-2 音乐长时间暂停自动挂起（Audio Suspend）**（已实现，待真机听测）
+  - 短暂停维持静音；超过 30 秒或熄屏暂停超过 15 秒后，安全点 fade/drain、teardown I2S、关闭文件并阻塞音频任务；恢复时重开并 seek 到记录位置后淡入。
+- **P1-3 Tickless Idle + Auto Light Sleep**（已实现）
+  - `CONFIG_FREERTOS_USE_TICKLESS_IDLE=y`、`CONFIG_PM_ENABLE=y` 与 `light_sleep_enable=true`；亮屏/半熄屏持有 `ESP_PM_NO_LIGHT_SLEEP`，真熄屏释放锁；手柄扫描 120ms，支持扩展芯片按键周期唤醒。
+- **P2-1 超长空闲自动 Deep Sleep**（按用户要求不做）
+- **P2-2 插电充电低功耗模式**（按用户要求不做）
+- **P3-1 避免无效 SD/UI 活动**（已实现）
+  - 外部封面查找收敛为 `cover.jpg` / `cover.png`，嵌入式 ID3 封面仍优先；同目录命中/未命中缓存 60 秒，文件失效时重新探测；
+  - 切歌路径更新先做内存延迟合并，亮屏静置 5 秒或暂停/退出时写入 NVS；底层 NVS 延迟提交继续合并写入。
+
+### 6.4 说明
+
+- P0-1 至 P1-3 与 P3-1 已按待办完成，P2-1/P2-2 按用户要求不实施。已完成 ESP-IDF、模拟器构建及 `verify_sim.py` / `verify_power.py` 回归；所有新增电源管理、熄屏唤醒与 Audio Suspend 行为都还需真机测试，未执行烧录。

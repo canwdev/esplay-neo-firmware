@@ -12,3 +12,4 @@ typedef struct {
 
 void hal_power_init(void);
 bool hal_power_read_battery(hal_battery_t *out);
+void hal_power_set_screen_off(bool screen_off);

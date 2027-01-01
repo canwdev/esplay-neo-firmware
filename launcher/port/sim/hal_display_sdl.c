@@ -83,6 +83,10 @@ void hal_display_set_brightness(uint8_t pct) {
   s_brightness = pct;
 }
 
+void hal_display_set_power(bool on) {
+  (void)on;
+}
+
 bool sim_save_bmp_rgb565(const char *path, const uint16_t *fb, int w, int h) {
   if (!path || !fb || w <= 0 || h <= 0)
     return false;

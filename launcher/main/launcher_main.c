@@ -1,6 +1,7 @@
 /* Esplay Launcher Main File */
 #include "esp_err.h"
 #include "esp_log.h"
+#include "esp_pm.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -26,6 +27,10 @@
 static const char *TAG = "launcher";
 
 ui_state_t g_ui = {0};
+#if CONFIG_PM_ENABLE
+static esp_pm_lock_handle_t s_display_no_sleep_lock;
+static bool s_display_no_sleep_lock_held;
+#endif
 
 #ifdef __GNUC__
 __attribute__((weak)) void app_init(void) {
@@ -41,9 +46,9 @@ void app_tick(void) {
 }
 #endif
 
-#define LVGL_TICK_PERIOD_MS           10
-#define MAIN_LOOP_MAX_DELAY_ACTIVE_MS 50
-#define MAIN_LOOP_MAX_DELAY_DIMMED_MS 100
+#define MAIN_LOOP_MAX_DELAY_ACTIVE_MS 20
+#define MAIN_LOOP_MAX_DELAY_SEMI_MS   50
+#define MAIN_LOOP_MAX_DELAY_OFF_MS    120
 
 void lvgl_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map) {
   if (!ui_backlight_is_off())
@@ -51,13 +56,41 @@ void lvgl_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map) {
   lv_display_flush_ready(disp);
 }
 
-static void increase_lvgl_tick(void *arg) {
-  (void)arg;
-  lv_tick_inc(LVGL_TICK_PERIOD_MS);
+static uint32_t lvgl_get_tick_ms(void) {
+  return (uint32_t)(esp_timer_get_time() / 1000);
+}
+
+static void init_power_management(void) {
+#if CONFIG_PM_ENABLE
+  const esp_pm_config_t pm_config = {
+      .max_freq_mhz = 160,
+      .min_freq_mhz = 80,
+      .light_sleep_enable = true,
+  };
+  ESP_ERROR_CHECK(esp_pm_configure(&pm_config));
+  ESP_ERROR_CHECK(esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "lcd_visible",
+                                     &s_display_no_sleep_lock));
+  ESP_ERROR_CHECK(esp_pm_lock_acquire(s_display_no_sleep_lock));
+  s_display_no_sleep_lock_held = true;
+#endif
+}
+
+static void sync_display_light_sleep_lock(void) {
+#if CONFIG_PM_ENABLE
+  bool display_is_truly_off = ui_backlight_is_off();
+  if (display_is_truly_off && s_display_no_sleep_lock_held) {
+    ESP_ERROR_CHECK(esp_pm_lock_release(s_display_no_sleep_lock));
+    s_display_no_sleep_lock_held = false;
+  } else if (!display_is_truly_off && !s_display_no_sleep_lock_held) {
+    ESP_ERROR_CHECK(esp_pm_lock_acquire(s_display_no_sleep_lock));
+    s_display_no_sleep_lock_held = true;
+  }
+#endif
 }
 
 static void init_system_components(void) {
   ESP_LOGI(TAG, "Hardware init start");
+  init_power_management();
   hal_settings_init();
   hal_power_init();
   hal_display_init();
@@ -95,12 +128,7 @@ static void init_lvgl_display(void) {
   lv_indev_set_read_cb(indev, input_bridge_lvgl_read);
   g_ui.input_device = indev;
 
-  const esp_timer_create_args_t lvgl_tick_timer_args = {
-      .callback = &increase_lvgl_tick, .name = "lvgl_tick"};
-  esp_timer_handle_t lvgl_tick_timer = NULL;
-  ESP_ERROR_CHECK(esp_timer_create(&lvgl_tick_timer_args, &lvgl_tick_timer));
-  ESP_ERROR_CHECK(
-      esp_timer_start_periodic(lvgl_tick_timer, LVGL_TICK_PERIOD_MS * 1000));
+  lv_tick_set_cb(lvgl_get_tick_ms);
 
   g_ui.screen = lv_obj_create(NULL);
   lv_screen_load(g_ui.screen);
@@ -121,18 +149,29 @@ static void init_ui(void) {
 }
 
 static uint32_t main_loop_max_delay_ms(void) {
-  return ui_backlight_is_on() ? MAIN_LOOP_MAX_DELAY_ACTIVE_MS
-                              : MAIN_LOOP_MAX_DELAY_DIMMED_MS;
+  if (ui_backlight_is_off())
+    return MAIN_LOOP_MAX_DELAY_OFF_MS;
+  if (ui_backlight_is_semi_off())
+    return MAIN_LOOP_MAX_DELAY_SEMI_MS;
+  return MAIN_LOOP_MAX_DELAY_ACTIVE_MS;
 }
 
 static void run_main_loop(void) {
   TickType_t xLast = xTaskGetTickCount();
   while (1) {
     app_tick();
-    uint32_t time_till_next = lv_timer_handler();
-    uint32_t max_delay = main_loop_max_delay_ms();
-    uint32_t delay =
-        (time_till_next > max_delay) ? max_delay : time_till_next;
+    input_bridge_poll();
+    sync_display_light_sleep_lock();
+    hal_power_set_screen_off(ui_backlight_is_off());
+
+    uint32_t delay = main_loop_max_delay_ms();
+    if (!ui_backlight_is_off()) {
+      uint32_t time_till_next = lv_timer_handler();
+      if (time_till_next != 0 && time_till_next < delay)
+        delay = time_till_next;
+    }
+    if (delay == 0)
+      delay = 1;
     vTaskDelay(pdMS_TO_TICKS(delay));
 
     if (!ui_backlight_is_on())

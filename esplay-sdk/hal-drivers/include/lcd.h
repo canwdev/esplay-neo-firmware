@@ -5,6 +5,8 @@
  * Defines LCD dimensions and the initialization function.
  */
 
+#include <stdbool.h>
+#include <stdint.h>
 #include "esp_lcd_panel_io.h"
 
 /** LCD display width in pixels. */
@@ -26,6 +28,11 @@ void lcd_init(esp_lcd_panel_handle_t *panel);
  * * @param brightness Value from 0 to 100
  */
 void lcd_set_brightness(uint8_t brightness);
+
+/**
+ * @brief Put the LCD panel controller into or out of low-power sleep.
+ */
+void lcd_set_power(bool on);
 
 void lcd_draw(esp_lcd_panel_handle_t panel, int x1, int y1, int x2, int y2,
               uint8_t *px_map);

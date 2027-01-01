@@ -14,15 +14,14 @@ static input_gamepad_state s_last;
 static input_gamepad_state s_sample;
 static bool s_last_valid;
 static bool s_sample_valid;
-static lv_timer_t *s_poll_timer;
 static bool s_block_enter_until_a_release;
 static bool s_swallow_until_all_released;
-static bool s_poll_dimmed;
 static bool s_wake_candidate_active;
 static input_gamepad_state s_wake_candidate_gp;
 
-#define INPUT_POLL_MS_ACTIVE 20
-#define INPUT_POLL_MS_DIMMED 50
+#define INPUT_POLL_MS_ACTIVE 10
+#define INPUT_POLL_MS_SEMI_OFF 50
+#define INPUT_POLL_MS_OFF 120
 
 void input_bridge_block_enter_until_release(void) {
   s_block_enter_until_a_release = true;
@@ -51,16 +50,15 @@ static bool input_same_pressed(const input_gamepad_state *a,
 }
 
 static void input_bridge_sync_poll_period(void) {
-  bool dimmed = !ui_backlight_is_on();
-  if (dimmed == s_poll_dimmed || !s_poll_timer)
-    return;
-  s_poll_dimmed = dimmed;
-  lv_timer_set_period(s_poll_timer, dimmed ? INPUT_POLL_MS_DIMMED
-                                           : INPUT_POLL_MS_ACTIVE);
+  uint32_t period = ui_backlight_is_off()
+                        ? INPUT_POLL_MS_OFF
+                        : (ui_backlight_is_semi_off()
+                               ? INPUT_POLL_MS_SEMI_OFF
+                               : INPUT_POLL_MS_ACTIVE);
+  hal_input_set_poll_period_ms(period);
 }
 
-static void input_poll_timer_cb(lv_timer_t *t) {
-  (void)t;
+static void input_poll_once(void) {
   input_bridge_sync_poll_period();
 
   input_gamepad_state gp;
@@ -96,6 +94,7 @@ static void input_poll_timer_cb(lv_timer_t *t) {
       s_last = gp;
       s_last_valid = true;
       ui_backlight_process();
+      input_bridge_sync_poll_period();
       return;
     }
 
@@ -106,20 +105,38 @@ static void input_poll_timer_cb(lv_timer_t *t) {
       s_last = gp;
       s_last_valid = true;
       ui_backlight_process();
+      input_bridge_sync_poll_period();
       return;
     }
 
     if (any_pressed || s_wake_candidate_active) {
       ui_backlight_process();
+      input_bridge_sync_poll_period();
       if (preview_is_active())
         preview_on_timer();
+      else
+        preview_audio_session_poll();
+      s_last = gp;
+      s_last_valid = true;
       return;
     }
+
+    ui_backlight_process();
+    input_bridge_sync_poll_period();
+    if (preview_is_active())
+      preview_on_timer();
+    else
+      preview_audio_session_poll();
+    s_last = gp;
+    s_last_valid = true;
+    return;
   }
 
   if (any_pressed)
     ui_backlight_refresh_timeout();
   ui_backlight_process();
+  input_bridge_sync_poll_period();
+  preview_audio_session_poll();
 
   bool edge[GAMEPAD_INPUT_MAX];
   for (int i = 0; i < GAMEPAD_INPUT_MAX; i++)
@@ -207,11 +224,8 @@ void input_bridge_init(void) {
   s_sample_valid = false;
   memset(&s_sample, 0, sizeof(s_sample));
   s_swallow_until_all_released = false;
-  s_poll_dimmed = false;
   s_wake_candidate_active = false;
   memset(&s_wake_candidate_gp, 0, sizeof(s_wake_candidate_gp));
-  s_poll_timer = lv_timer_create(input_poll_timer_cb, INPUT_POLL_MS_ACTIVE, NULL);
-  lv_timer_set_repeat_count(s_poll_timer, -1);
   input_bridge_sync_poll_period();
 }
 
@@ -271,7 +285,4 @@ void input_bridge_lvgl_read(lv_indev_t *indev, lv_indev_data_t *data) {
   }
 }
 
-void input_bridge_poll(void) {
-  if (s_poll_timer)
-    input_poll_timer_cb(s_poll_timer);
-}
+void input_bridge_poll(void) { input_poll_once(); }

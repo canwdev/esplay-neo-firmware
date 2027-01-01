@@ -66,6 +66,12 @@ static int16_t s_edge_fade_buf[AUDIO_EDGE_FADE_MAX_FRAMES * 2];
 static volatile bool s_stop_requested;
 static volatile bool s_playing;
 static volatile bool s_paused;
+static volatile bool s_screen_off;
+static volatile bool s_suspend_requested;
+static volatile bool s_audio_suspended;
+static volatile uint32_t s_pause_started_ms;
+static uint32_t s_resume_position_ms;
+static bool s_resume_after_suspend;
 static volatile uint8_t s_volume = 50;
 static volatile uint32_t s_gain_q15 = 8192;
 static volatile int32_t s_seek_delta_sec;
@@ -80,6 +86,7 @@ static TaskHandle_t s_audio_task;
 static SemaphoreHandle_t s_req_mutex;
 static char *s_pending_path;
 static uint32_t s_pending_gen;
+
 
 static bool audio_should_abort(void) {
   return s_stop_requested || s_play_gen != s_active_gen;
@@ -118,6 +125,7 @@ static wav_pcm_info_t s_active_wi;
 
 static bool audio_wait_while_paused(void);
 static void audio_output_fade_and_drain(void);
+static uint32_t audio_now_ms(void);
 
 static uint16_t read_u16_le(const uint8_t *p) {
   return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
@@ -284,7 +292,7 @@ static esp_err_t i2s_write_pcm(int16_t *samples, size_t sample_count) {
 
   while (written_total < bytes && !audio_should_abort()) {
     if (audio_wait_while_paused())
-      return ESP_OK;
+      return s_suspend_requested ? ESP_ERR_NOT_FINISHED : ESP_OK;
 
     size_t nwritten = 0;
     esp_err_t err =
@@ -429,7 +437,20 @@ static bool audio_wait_while_paused(void) {
   while (s_paused && !audio_should_abort()) {
     if (s_seek_pending)
       return true;
-    /* Keep I2S fed with silence so headphone path doesn't buzz on pause. */
+
+    uint32_t suspend_after_ms = s_screen_off ? 15000u : 30000u;
+    if ((uint32_t)(audio_now_ms() - s_pause_started_ms) >= suspend_after_ms) {
+      s_suspend_requested = true;
+      audio_output_fade_and_drain();
+      amp_disable();
+      i2s_teardown();
+      s_audio_suspended = true;
+      ESP_LOGI(TAG, "audio suspended at %" PRIu32 "ms", s_position_ms);
+      return true;
+    }
+
+    /* Keep short pauses quiet; long pauses tear down I2S/APLL at this safe
+     * point and the task reopens the file from the saved position. */
     if (s_tx_chan && s_i2s_enabled) {
       size_t nwritten = 0;
       i2s_channel_write(s_tx_chan, s_silence_buf, sizeof(s_silence_buf),
@@ -573,6 +594,8 @@ static esp_err_t stream_wav_body(FILE *f, const wav_pcm_info_t *info) {
 
   while (remaining > 0 && !audio_should_abort()) {
     bool paused_wait = audio_wait_while_paused();
+    if (s_suspend_requested)
+      return ESP_ERR_NOT_FINISHED;
     audio_seek_req_t seek;
     if (audio_take_seek(&seek)) {
       /* Keep AMP and I2S running during scrub. Fade queued PCM to silence
@@ -859,6 +882,9 @@ static void mp3_apply_seek_position(FILE *f, uint32_t target, long file_size,
 
 static esp_err_t stream_mp3_body(FILE *f, long file_size,
                                  const mp3_probe_t *probe) {
+  bool resume = s_resume_after_suspend;
+  uint32_t resume_ms = s_resume_position_ms;
+  s_resume_after_suspend = false;
   mp3dec_init(s_mp3_dec);
 
   size_t   rd              = 0;
@@ -875,10 +901,18 @@ static esp_err_t stream_mp3_body(FILE *f, long file_size,
   long stream_start = (probe && probe->valid) ? probe->first_frame : 0;
   if (fseek(f, stream_start, SEEK_SET) != 0)
     return ESP_FAIL;
+  if (resume && resume_ms > 0) {
+    mp3_apply_seek_position(f, resume_ms, file_size, probe, 0, &fill,
+                            &decoded_samples, &eof_reached);
+    if (eof_reached)
+      return ESP_OK;
+  }
 
   while (!audio_should_abort()) {
     /* ---- pause / scrub seek ---- */
     bool paused_wait = audio_wait_while_paused();
+    if (s_suspend_requested)
+      return ESP_ERR_NOT_FINISHED;
     audio_seek_req_t seek;
     if (audio_take_seek(&seek)) {
       /* Keep AMP and I2S running during scrub. Fade queued PCM to silence
@@ -1044,6 +1078,11 @@ static esp_err_t play_wav_file(FILE *f) {
   s_wav_position_bytes = 0;
   s_duration_ms = wav_bytes_to_ms(&wi, wi.data_size);
   s_position_ms = 0;
+  if (s_resume_after_suspend) {
+    if (!wav_apply_seek_ms(f, &wi, s_resume_position_ms))
+      return ESP_FAIL;
+    s_resume_after_suspend = false;
+  }
 
   /* Set up fresh I2S and pre-fill silence before enabling the amplifier, so
    * track changes start cleanly instead of popping/noisy output. */
@@ -1222,17 +1261,21 @@ static void audio_task_main(void *arg) {
 
     s_active_gen = gen;
     s_stop_requested = false;
+    s_suspend_requested = false;
+    s_audio_suspended = false;
+    s_resume_after_suspend = false;
+    s_resume_position_ms = 0;
     s_playing = true;
     s_paused = false;
+    s_pause_started_ms = 0;
     s_position_ms = 0;
     s_duration_ms = 0;
     audio_seek_clear();
 
     ESP_LOGD(TAG, "start path=%s", path);
-    FILE *f = fopen(path, "rb");
     bool is_mp3 = path_is_mp3(path);
-    if (!f) {
-      ESP_LOGE(TAG, "fopen failed: %s errno=%d", path, errno);
+    if (is_mp3 && (!s_mp3_dec || !s_mp3_buf)) {
+      ESP_LOGE(TAG, "MP3 buffers not initialized");
       free(path);
       amp_disable();
       i2s_teardown();
@@ -1240,33 +1283,53 @@ static void audio_task_main(void *arg) {
       s_paused = false;
       continue;
     }
-    free(path);
 
-    if (is_mp3 && (!s_mp3_dec || !s_mp3_buf)) {
-      ESP_LOGE(TAG, "MP3 buffers not initialized");
+    esp_err_t err = ESP_OK;
+    for (;;) {
+      FILE *f = fopen(path, "rb");
+      if (!f) {
+        ESP_LOGE(TAG, "fopen failed: %s errno=%d", path, errno);
+        err = ESP_FAIL;
+        break;
+      }
+
+      err = is_mp3 ? play_mp3_file(f) : play_wav_file(f);
       fclose(f);
-      amp_disable();
-      i2s_teardown();
-      s_playing = false;
-      s_paused = false;
-      continue;
+
+      if (err != ESP_ERR_NOT_FINISHED || !s_suspend_requested)
+        break;
+
+      s_resume_position_ms = s_position_ms;
+      s_audio_suspended = true;
+      while (!audio_should_abort() && s_paused)
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+      if (audio_should_abort())
+        break;
+
+      s_suspend_requested = false;
+      s_audio_suspended = false;
+      s_resume_after_suspend = true;
+      ESP_LOGI(TAG, "audio resume from %" PRIu32 "ms", s_resume_position_ms);
     }
 
-    esp_err_t err = is_mp3 ? play_mp3_file(f) : play_wav_file(f);
+    free(path);
     if (err == ESP_ERR_NOT_SUPPORTED)
       ESP_LOGE(TAG, "Unsupported audio format");
-    else if (err != ESP_OK && !audio_should_abort())
+    else if (err != ESP_OK && err != ESP_ERR_NOT_FINISHED &&
+             !audio_should_abort())
       ESP_LOGE(TAG, "Playback failed: %s", esp_err_to_name(err));
-    fclose(f);
 
     audio_output_fade_and_drain();
 
     bool natural_end = !audio_should_abort();
     s_playing = false;
     s_paused = false;
+    s_suspend_requested = false;
+    s_audio_suspended = false;
+    s_resume_after_suspend = false;
 
     /* Keep the powered, silent output alive across a manual/automatic track
-     * change. Natural end detection runs from the UI timer, so give it a brief
+     * change. Natural end detection runs from the UI poll; give it a brief
      * window to enqueue the next track before powering the AMP down. */
     bool switching = audio_has_pending_track();
     if (!switching && natural_end)
@@ -1307,6 +1370,8 @@ void audio_stop_playback(void) {
     s_play_gen++;
     xSemaphoreGive(s_req_mutex);
   }
+  if (s_audio_task)
+    xTaskNotifyGive(s_audio_task);
 }
 
 bool audio_is_playing(void) { return s_playing; }
@@ -1321,6 +1386,7 @@ int audio_get_eq_preset(void) { return (int)eq_get_preset(); }
 
 void audio_pause(void) {
   if (s_playing && !s_paused) {
+    s_pause_started_ms = audio_now_ms();
     s_paused = true;
     amp_disable();
   }
@@ -1329,7 +1395,11 @@ void audio_pause(void) {
 void audio_resume(void) {
   if (s_playing && s_paused) {
     s_paused = false;
-    amp_enable();
+    s_pause_started_ms = 0;
+    if (!s_suspend_requested && !s_audio_suspended)
+      amp_enable();
+    if (s_audio_task)
+      xTaskNotifyGive(s_audio_task);
   }
 }
 
@@ -1343,6 +1413,8 @@ void audio_toggle_pause(void) {
 }
 
 bool audio_is_paused(void) { return s_paused; }
+
+void audio_set_screen_off(bool screen_off) { s_screen_off = screen_off; }
 
 void audio_seek_seconds(int delta) {
   if (!s_playing || delta == 0)

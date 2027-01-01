@@ -25,6 +25,7 @@ void battery_level_init();
 void battery_level_read(battery_state *out_state);
 void battery_level_force_voltage(float volts);
 void battery_monitor_enabled_set(int value);
+void battery_monitor_screen_off_set(bool screen_off);
 charging_state getChargeStatus();
 void system_led_set(int state);
 void system_activity_notify(void);

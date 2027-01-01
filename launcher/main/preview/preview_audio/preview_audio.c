@@ -54,7 +54,6 @@ static char    s_current_path[AUDIO_PATH_MAX];
 static bool    s_active;
 static bool    s_session_active;
 static bool    s_close_to_background;
-static lv_timer_t *s_session_timer;
 static play_mode_t s_play_mode;
 /* Set true once the current track is confirmed playing; cleared on track end
  * or when a new track is started, to gate auto-advance triggering. */
@@ -68,6 +67,10 @@ static bool s_last_lrc_flag;
 static char s_tech_buf[128];
 static image_document_t s_cover;
 static bool s_cover_ready;
+static bool s_cover_cache_valid;
+static char s_cover_cache_dir[AUDIO_PATH_MAX];
+static char s_cover_cache_path[AUDIO_PATH_MAX];
+static uint32_t s_cover_cache_ms;
 
 #define AUDIO_META_TASK_STACK 16384
 #define AUDIO_META_TASK_PRIO  1
@@ -81,6 +84,7 @@ typedef struct {
 } audio_meta_result_t;
 
 static void *s_meta_mutex;
+static void *s_meta_event;
 static bool s_meta_worker_started;
 static uint32_t s_meta_generation;
 static char s_meta_request_path[AUDIO_PATH_MAX];
@@ -92,12 +96,15 @@ static bool s_meta_track_valid;
 static bool s_meta_track_enabled;
 static bool s_meta_track_loaded;
 static bool s_meta_track_requested;
+static bool s_persist_armed;
+static bool s_persist_path_dirty;
+static char s_persist_pending_path[AUDIO_PATH_MAX];
+static uint32_t s_persist_path_changed_ms;
 
 static const char *preview_audio_current_path(void);
 static void preview_audio_reset_session_state(void);
 static void preview_audio_stop_session_internal(void);
 static void preview_audio_session_tick(bool force_ui);
-static void preview_audio_session_timer_cb(lv_timer_t *timer);
 static bool preview_audio_prepare_session(const char *path, char *shared_names,
                                           int shared_count, int shared_index,
                                           int shared_name_stride,
@@ -124,22 +131,6 @@ static const input_repeat_config_t s_seek_repeat_config = {
 
 /* ------------------------------------------------------------------ helpers */
 
-static void preview_audio_ensure_session_timer(void) {
-  if (s_session_timer)
-    return;
-  s_session_timer =
-      lv_timer_create(preview_audio_session_timer_cb, 100, NULL);
-  if (s_session_timer)
-    lv_timer_set_repeat_count(s_session_timer, -1);
-}
-
-static void preview_audio_drop_session_timer(void) {
-  if (!s_session_timer)
-    return;
-  lv_timer_delete(s_session_timer);
-  s_session_timer = NULL;
-}
-
 static bool preview_audio_path_exists(const char *path) {
   if (!path || path[0] == '\0')
     return false;
@@ -155,10 +146,36 @@ static bool preview_audio_path_exists(const char *path) {
 #endif
 }
 
+static void preview_audio_persist_path(bool force) {
+  if (!s_persist_path_dirty)
+    return;
+  if (!force && (ui_backlight_is_off() ||
+                 (uint32_t)(platform_millis() - s_persist_path_changed_ms) <
+                     5000u))
+    return;
+  hal_settings_save_str(SettingMusicSessionPath, s_persist_pending_path);
+  s_persist_path_dirty = false;
+}
+
 static void preview_audio_persist_state(bool armed) {
-  hal_settings_save(SettingMusicSessionArmed, armed ? 1 : 0);
+  if (armed) {
+    if (!s_persist_armed)
+      hal_settings_save(SettingMusicSessionArmed, 1);
+    s_persist_armed = true;
+    if (s_current_path[0] != '\0') {
+      strlcpy(s_persist_pending_path, s_current_path,
+              sizeof(s_persist_pending_path));
+      s_persist_path_dirty = true;
+      s_persist_path_changed_ms = platform_millis();
+    }
+    return;
+  }
+
+  preview_audio_persist_path(true);
+  hal_settings_save(SettingMusicSessionArmed, 0);
   if (s_current_path[0] != '\0')
     hal_settings_save_str(SettingMusicSessionPath, s_current_path);
+  s_persist_armed = false;
 }
 
 static void preview_audio_sync_file_manager_cwd(void) {
@@ -223,36 +240,33 @@ static bool preview_audio_load_cover(const char *audio_path,
     dir[len] = '\0';
   }
 
-  char candidate[AUDIO_PATH_MAX];
-  const char *base = slash ? slash + 1 : audio_path;
-  const char *dot = strrchr(base, '.');
-  size_t base_len = dot ? (size_t)(dot - base) : strlen(base);
-  static const char *const exts[] = {".jpg", ".jpeg", ".png"};
-  if (base_len > 0 && base_len + 8 < sizeof(candidate)) {
-    for (size_t i = 0; i < sizeof(exts) / sizeof(exts[0]); i++) {
-      char name[256];
-      if (base_len >= sizeof(name))
-        break;
-      memcpy(name, base, base_len);
-      name[base_len] = '\0';
-      if (strlcat(name, exts[i], sizeof(name)) >= sizeof(name))
-        continue;
-      if (!preview_audio_cover_join(candidate, sizeof(candidate), dir, name))
-        continue;
-      if (preview_audio_try_cover_path(candidate, out))
-        return true;
-    }
+  uint32_t now = platform_millis();
+  if (s_cover_cache_valid && strcmp(dir, s_cover_cache_dir) == 0 &&
+      (uint32_t)(now - s_cover_cache_ms) < 60000u) {
+    if (s_cover_cache_path[0] == '\0')
+      return false;
+    if (preview_audio_try_cover_path(s_cover_cache_path, out))
+      return true;
+    s_cover_cache_valid = false;
   }
 
-  static const char *const names[] = {
-      "cover.jpg", "cover.png", "folder.jpg", "folder.png",
-      "album.jpg", "album.png", "front.jpg", "front.png"};
+  char candidate[AUDIO_PATH_MAX];
+  static const char *const names[] = {"cover.jpg", "cover.png"};
   for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
     if (!preview_audio_cover_join(candidate, sizeof(candidate), dir, names[i]))
       continue;
-    if (preview_audio_try_cover_path(candidate, out))
+    if (preview_audio_try_cover_path(candidate, out)) {
+      strlcpy(s_cover_cache_dir, dir, sizeof(s_cover_cache_dir));
+      strlcpy(s_cover_cache_path, candidate, sizeof(s_cover_cache_path));
+      s_cover_cache_ms = now;
+      s_cover_cache_valid = true;
       return true;
+    }
   }
+  strlcpy(s_cover_cache_dir, dir, sizeof(s_cover_cache_dir));
+  s_cover_cache_path[0] = '\0';
+  s_cover_cache_ms = now;
+  s_cover_cache_valid = true;
   return false;
 }
 
@@ -340,7 +354,7 @@ static void preview_audio_meta_worker(void *arg) {
     platform_mutex_unlock(mutex);
 
     if (!have_request) {
-      platform_sleep_ms(20);
+      platform_event_wait(s_meta_event, UINT32_MAX);
       continue;
     }
 
@@ -365,7 +379,7 @@ static void preview_audio_meta_worker(void *arg) {
         s_meta_request_valid = true;
       }
       platform_mutex_unlock(mutex);
-      platform_sleep_ms(20);
+      platform_event_wait(s_meta_event, UINT32_MAX);
       continue;
     }
 
@@ -394,6 +408,12 @@ static void preview_audio_meta_ensure_worker(void) {
     return;
   if (!preview_audio_meta_mutex()) {
     PREVIEW_AUDIO_LOGW("metadata mutex alloc failed");
+    return;
+  }
+  if (!s_meta_event)
+    s_meta_event = platform_event_create();
+  if (!s_meta_event) {
+    PREVIEW_AUDIO_LOGW("metadata event alloc failed");
     return;
   }
   if (platform_thread_start("audio_meta", preview_audio_meta_worker, NULL,
@@ -434,6 +454,7 @@ static void preview_audio_meta_request(const char *path) {
   s_meta_request_valid = true;
   platform_mutex_unlock(mutex);
   preview_audio_meta_ensure_worker();
+  platform_event_signal(s_meta_event);
 }
 
 static void preview_audio_meta_maybe_request(void) {
@@ -724,7 +745,6 @@ static void preview_audio_start_track(const char *path) {
 
   /* Start audio first; metadata parsing and cover decoding happen on a
    * background worker so track switches never delay or interrupt playback. */
-  preview_audio_ensure_session_timer();
   preview_audio_persist_state(true);
   audio_play_file_async(path);
 
@@ -836,7 +856,6 @@ static void preview_audio_reset_session_state(void) {
   audio_ui_close(&s_ui);
   preview_audio_release_cover();
   audio_tag_cache_init(&s_tag_cache);
-  preview_audio_drop_session_timer();
   s_current_path[0] = '\0';
   s_active = false;
   s_session_active = false;
@@ -973,6 +992,7 @@ static void preview_audio_session_tick(bool force_ui) {
 
   bool playing = audio_is_playing();
   bool paused  = audio_is_paused();
+  preview_audio_persist_path(paused);
 
   if (!s_track_confirmed_playing && playing)
     s_track_confirmed_playing = true;
@@ -1007,9 +1027,9 @@ static void preview_audio_session_tick(bool force_ui) {
     preview_audio_update_ui(force_ui);
 }
 
-static void preview_audio_session_timer_cb(lv_timer_t *timer) {
-  (void)timer;
-  preview_audio_session_tick(false);
+void preview_audio_session_poll(void) {
+  if (s_session_active && !s_active)
+    preview_audio_session_tick(false);
 }
 
 static void preview_audio_on_timer(void) {

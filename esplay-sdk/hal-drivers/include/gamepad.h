@@ -29,6 +29,7 @@
 void gamepad_init();
 void input_gamepad_terminate();
 void gamepad_read(input_gamepad_state *out_state);
+void gamepad_set_poll_period_ms(uint32_t period_ms);
 input_gamepad_state gamepad_input_read_raw();
 
 #endif

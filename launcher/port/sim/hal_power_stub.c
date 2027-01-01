@@ -10,6 +10,10 @@ static int sim_env_flag(const char *name) {
 void hal_power_init(void) {
 }
 
+void hal_power_set_screen_off(bool screen_off) {
+  (void)screen_off;
+}
+
 bool hal_power_read_battery(hal_battery_t *out) {
   if (!out)
     return false;

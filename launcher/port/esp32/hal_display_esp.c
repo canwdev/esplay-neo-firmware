@@ -25,3 +25,7 @@ void hal_display_flush(int x1, int y1, int x2, int y2, uint8_t *rgb565) {
 void hal_display_set_brightness(uint8_t pct) {
   lcd_set_brightness(pct);
 }
+
+void hal_display_set_power(bool on) {
+  lcd_set_power(on);
+}

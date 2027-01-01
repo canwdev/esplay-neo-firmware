@@ -58,3 +58,19 @@ void platform_mutex_destroy(void *mutex) {
   if (mutex)
     SDL_DestroyMutex((SDL_mutex *)mutex);
 }
+
+void *platform_event_create(void) { return (void *)SDL_CreateSemaphore(0); }
+
+void platform_event_signal(void *event) {
+  if (event)
+    SDL_SemPost((SDL_sem *)event);
+}
+
+bool platform_event_wait(void *event, uint32_t timeout_ms) {
+  if (!event)
+    return false;
+  int result = timeout_ms == UINT32_MAX
+                   ? SDL_SemWait((SDL_sem *)event)
+                   : SDL_SemWaitTimeout((SDL_sem *)event, timeout_ms);
+  return result == 0;
+}

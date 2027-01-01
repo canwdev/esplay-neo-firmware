@@ -5,6 +5,7 @@
 
 extern const preview_app_t preview_audio_app;
 bool preview_audio_session_is_active(void);
+void preview_audio_session_poll(void);
 bool preview_audio_session_is_playback_live(void);
 const char *preview_audio_session_current_path(void);
 bool preview_audio_session_switch_track(int delta);

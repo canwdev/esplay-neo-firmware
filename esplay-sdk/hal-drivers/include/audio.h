@@ -31,6 +31,7 @@ void audio_pause(void);
 void audio_resume(void);
 void audio_toggle_pause(void);
 bool audio_is_paused(void);
+void audio_set_screen_off(bool screen_off);
 
 void audio_seek_seconds(int delta);
 uint32_t audio_get_position_ms(void);

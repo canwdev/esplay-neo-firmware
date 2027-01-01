@@ -18,6 +18,7 @@
 #include "libs/gif/AnimatedGIF/src/AnimatedGIF.h"
 
 #ifdef ESP_PLATFORM
+#include "esp_pm.h"
 #include "miniz.h"
 #endif
 
@@ -176,10 +177,40 @@ static void image_ensure_image_cache_handlers(void) {
 }
 
 static void *s_decode_mutex;
+#ifdef ESP_PLATFORM
+static esp_pm_lock_handle_t s_decode_pm_lock;
+#endif
+
+static bool image_perf_lock_acquire(void) {
+#ifdef ESP_PLATFORM
+  return s_decode_pm_lock &&
+         esp_pm_lock_acquire(s_decode_pm_lock) == ESP_OK;
+#else
+  return false;
+#endif
+}
+
+static void image_perf_lock_release(bool acquired) {
+#ifdef ESP_PLATFORM
+  if (acquired)
+    (void)esp_pm_lock_release(s_decode_pm_lock);
+#else
+  (void)acquired;
+#endif
+}
 
 void image_decode_init(void) {
   if (!s_decode_mutex)
     s_decode_mutex = platform_mutex_create();
+#ifdef ESP_PLATFORM
+  if (!s_decode_pm_lock) {
+    esp_err_t err = esp_pm_lock_create(ESP_PM_CPU_FREQ_MAX, 0, "image_decode",
+                                       &s_decode_pm_lock);
+    if (err != ESP_OK)
+      platform_log(PLATFORM_LOG_WARN, TAG, "CPU frequency lock unavailable: %s",
+                   esp_err_to_name(err));
+  }
+#endif
   image_ensure_image_cache_handlers();
 }
 
@@ -1233,6 +1264,7 @@ bool image_document_open(const char *path, image_kind_t kind, int32_t max_w,
   if (!path || !doc || max_w <= 0 || max_h <= 0)
     return false;
   memset(doc, 0, sizeof(*doc));
+  bool perf_locked = image_perf_lock_acquire();
   if (s_decode_mutex)
     platform_mutex_lock(s_decode_mutex);
   bool ok = false;
@@ -1251,6 +1283,7 @@ bool image_document_open(const char *path, image_kind_t kind, int32_t max_w,
   }
   if (s_decode_mutex)
     platform_mutex_unlock(s_decode_mutex);
+  image_perf_lock_release(perf_locked);
   return ok;
 }
 
@@ -1260,6 +1293,7 @@ bool image_document_open_mem(const uint8_t *data, size_t size,
   if (!data || size == 0 || !doc || max_w <= 0 || max_h <= 0)
     return false;
   memset(doc, 0, sizeof(*doc));
+  bool perf_locked = image_perf_lock_acquire();
   if (s_decode_mutex)
     platform_mutex_lock(s_decode_mutex);
   bool ok = false;
@@ -1275,22 +1309,27 @@ bool image_document_open_mem(const uint8_t *data, size_t size,
   }
   if (s_decode_mutex)
     platform_mutex_unlock(s_decode_mutex);
+  image_perf_lock_release(perf_locked);
   return ok;
 }
 
 bool image_document_next_gif_frame(image_document_t *doc, int32_t *delay_ms) {
   if (!doc || !doc->gif || doc->kind != IMAGE_KIND_GIF)
     return false;
+  bool perf_locked = image_perf_lock_acquire();
   GIFIMAGE *gif = (GIFIMAGE *)doc->gif;
   int delay = 0;
   (void)GIF_playFrame(gif, &delay, NULL);
-  if (GIF_getLastError(gif) != GIF_SUCCESS)
+  if (GIF_getLastError(gif) != GIF_SUCCESS) {
+    image_perf_lock_release(perf_locked);
     return false;
+  }
   if (delay <= 0)
     delay = IMAGE_GIF_DEFAULT_DELAY_MS;
   doc->frame_delay_ms = delay;
   if (delay_ms)
     *delay_ms = delay;
+  image_perf_lock_release(perf_locked);
   return true;
 }
 

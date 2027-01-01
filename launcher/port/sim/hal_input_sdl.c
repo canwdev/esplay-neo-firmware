@@ -144,6 +144,10 @@ void hal_input_poll(void) {
   sim_auto_apply();
 }
 
+void hal_input_set_poll_period_ms(uint32_t period_ms) {
+  (void)period_ms;
+}
+
 void hal_input_read(input_gamepad_state *out) {
   if (!out)
     return;

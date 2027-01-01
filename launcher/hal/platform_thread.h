@@ -11,3 +11,6 @@ void *platform_mutex_create(void);
 void platform_mutex_lock(void *mutex);
 void platform_mutex_unlock(void *mutex);
 void platform_mutex_destroy(void *mutex);
+void *platform_event_create(void);
+void platform_event_signal(void *event);
+bool platform_event_wait(void *event, uint32_t timeout_ms);

@@ -1,4 +1,5 @@
 #include "ui_backlight.h"
+#include "hal_audio.h"
 #include "hal_display.h"
 #include "hal_power.h"
 #include "hal_settings.h"
@@ -75,6 +76,9 @@ void ui_backlight_set_on(bool on) {
     if (s_state != BACKLIGHT_STATE_ON) {
       bool was_off = (s_state == BACKLIGHT_STATE_OFF);
       s_state = BACKLIGHT_STATE_ON;
+      hal_audio_set_screen_off(false);
+      if (was_off)
+        hal_display_set_power(true);
       hal_display_set_brightness(s_restore_brightness);
       if (was_off) {
         lv_obj_t *scr = lv_screen_active();
@@ -91,6 +95,8 @@ void ui_backlight_set_on(bool on) {
   if (s_state != BACKLIGHT_STATE_OFF) {
     s_state = BACKLIGHT_STATE_OFF;
     hal_display_set_brightness(0);
+    hal_display_set_power(false);
+    hal_audio_set_screen_off(true);
     platform_log(PLATFORM_LOG_INFO, TAG, "Backlight OFF (auto-timeout)");
   }
   s_last_activity_ms = lv_tick_get();
