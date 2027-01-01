@@ -15,7 +15,7 @@
 - **音乐播放器** — WAV/MP3，支持封面、歌词、后台播放与元数据解析开关
 - **文本阅读器** — TXT 等支持格式，UTF-8 / GB2312
 - **图片查看器** — BMP / JPG / PNG / GIF
-- **设置** — 亮度、音量、Music Metadata、主题、熄屏、插电常亮、重启、LCD 测试
+- **设置** — 亮度、对比度、音量、Music Metadata、主题、熄屏、插电常亮、重启、LCD 测试
 - **中日韩字体**（Vonwaon 12px）
 - **PC 模拟器**（可选）— 桌面端 UI 开发，见 [docs/SIMULATOR.md](docs/SIMULATOR.md)
 

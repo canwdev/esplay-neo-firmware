@@ -54,7 +54,7 @@ cd d:\Projects\dev-hardware\esplay-neo-firmware\launcher\sim
 
 - Home：左右切换 Files / Settings，A 进入
 - Files：浏览 `.\test_sd\`（映射为 SD 根目录），A 打开目录或预览；B 返回上级或回 Home；Menu 打开上下文菜单（Delete）
-- Settings：Brightness / Volume / Theme / Screen Off / Reboot / Screen Test + Storage / Battery / About
+- Settings：Brightness / Contrast / Volume / Metadata / Theme / Screen Off / Reboot / Screen Test + Storage / Battery / About
 - Screen Test：←/→ 切换 pattern，B 返回
 - Text Preview：支持 UTF-8 / GB2312 文本分页；方向键/L/R 翻页；Menu 切换背光
 - Audio Preview：Simulator 中不播放音频，仅显示提示信息；真机上保留原有播放逻辑
@@ -66,7 +66,7 @@ cd d:\Projects\dev-hardware\esplay-neo-firmware\launcher\sim
 
 ## 设置持久化（Simulator）
 
-- Settings 会保存到当前目录下的 `launcher_sim_settings.ini`（如 Theme / Brightness / Volume / Screen Off）。
+- Settings 会保存到当前目录下的 `launcher_sim_settings.ini`（如 Theme / Brightness / Contrast / Volume / Screen Off）。
 - Reboot 在 Simulator 中等价于 `exit(0)`。
 
 ## 说明与限制（Phase 4）

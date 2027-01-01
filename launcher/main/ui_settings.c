@@ -30,6 +30,7 @@ static const char *TAG = "ui_settings";
 typedef enum {
   ROW_BACK = 0,
   ROW_BRIGHTNESS,
+  ROW_CONTRAST,
   ROW_VOLUME,
   ROW_METADATA,
   ROW_THEME,
@@ -51,6 +52,7 @@ static lv_obj_t *s_scroll;
 static settings_row_t s_focus_row = ROW_BRIGHTNESS;
 static lv_coord_t s_scroll_y = 0;
 static int32_t s_brightness = 70;
+static int32_t s_contrast = 100;
 static int32_t s_volume = 50;
 static int32_t s_music_metadata = 1;
 static int32_t s_theme = 0;
@@ -91,6 +93,11 @@ static void settings_save_brightness(void) {
   hal_settings_save(SettingBacklight, s_brightness);
   ui_backlight_set_brightness_cache((uint8_t)s_brightness);
   hal_display_set_brightness((uint8_t)s_brightness);
+}
+
+static void settings_save_contrast(void) {
+  hal_settings_save(SettingContrast, s_contrast);
+  hal_display_set_contrast((uint8_t)s_contrast);
 }
 
 static void settings_save_volume(void) {
@@ -147,6 +154,10 @@ static void settings_update_row_label(settings_row_t row) {
     snprintf(buf, sizeof(buf), "Brightness: %ld%%", (long)s_brightness);
     settings_label_set(s_row_labels[row], buf);
     break;
+  case ROW_CONTRAST:
+    snprintf(buf, sizeof(buf), "Contrast: %ld%%", (long)s_contrast);
+    settings_label_set(s_row_labels[row], buf);
+    break;
   case ROW_VOLUME:
     snprintf(buf, sizeof(buf), "Volume: %ld%%", (long)s_volume);
     settings_label_set(s_row_labels[row], buf);
@@ -195,6 +206,7 @@ static void settings_update_row_labels(void) {
   if (!s_row_labels[ROW_BRIGHTNESS])
     return;
   settings_update_row_label(ROW_BRIGHTNESS);
+  settings_update_row_label(ROW_CONTRAST);
   settings_update_row_label(ROW_VOLUME);
   settings_update_row_label(ROW_METADATA);
   settings_update_row_label(ROW_THEME);
@@ -224,7 +236,7 @@ static void settings_sync_focus_row_from_obj(lv_obj_t *obj) {
 
 static const input_repeat_config_t *settings_adjust_repeat_for_obj(lv_obj_t *obj) {
   settings_row_t row = settings_row_from_obj(obj);
-  if (row == ROW_BRIGHTNESS || row == ROW_VOLUME)
+  if (row == ROW_BRIGHTNESS || row == ROW_CONTRAST || row == ROW_VOLUME)
     return &s_settings_adjust_repeat;
   if (row == ROW_METADATA || row == ROW_THEME ||
       row == ROW_BACKLIGHT_TIMEOUT || row == ROW_KEEP_ON_CHARGING ||
@@ -283,6 +295,16 @@ static bool settings_adjust_obj(lv_obj_t *obj, int delta, int scale) {
       s_brightness = 100;
     settings_save_brightness();
     settings_update_row_label(ROW_BRIGHTNESS);
+    return true;
+  }
+  if (row == ROW_CONTRAST) {
+    s_contrast += delta * scale * 5;
+    if (s_contrast < 50)
+      s_contrast = 50;
+    if (s_contrast > 200)
+      s_contrast = 200;
+    settings_save_contrast();
+    settings_update_row_label(ROW_CONTRAST);
     return true;
   }
   if (row == ROW_VOLUME) {
@@ -541,6 +563,8 @@ void ui_settings_detach_ui(void) {
 void ui_settings_load_persisted(void) {
   if (hal_settings_load(SettingBacklight, &s_brightness) != 0)
     s_brightness = 70;
+  if (hal_settings_load(SettingContrast, &s_contrast) != 0)
+    s_contrast = 100;
   if (hal_settings_load(SettingAudioVolume, &s_volume) != 0)
     s_volume = 50;
   if (hal_settings_load(SettingUiTheme, &s_theme) != 0)
@@ -565,6 +589,10 @@ void ui_settings_load_persisted(void) {
     s_brightness = 1;
   if (s_brightness > 100)
     s_brightness = 100;
+  if (s_contrast < 50)
+    s_contrast = 50;
+  if (s_contrast > 200)
+    s_contrast = 200;
   if (s_volume < 0)
     s_volume = 0;
   if (s_volume > 100)
@@ -574,6 +602,7 @@ void ui_settings_load_persisted(void) {
 
   hal_display_set_brightness((uint8_t)s_brightness);
   ui_backlight_set_brightness_cache((uint8_t)s_brightness);
+  hal_display_set_contrast((uint8_t)s_contrast);
   hal_audio_set_volume((uint8_t)s_volume);
   ui_backlight_set_keep_on_charging(s_keep_on_charging != 0);
 
@@ -638,6 +667,7 @@ void ui_settings_create(void) {
   } rows[] = {
       {ROW_BACK, LV_SYMBOL_LEFT, "Back"},
       {ROW_BRIGHTNESS, LV_SYMBOL_IMAGE, "Brightness"},
+      {ROW_CONTRAST, LV_SYMBOL_TINT, "Contrast"},
       {ROW_VOLUME, LV_SYMBOL_VOLUME_MAX, "Volume"},
       {ROW_METADATA, LV_SYMBOL_FILE, "Music Metadata"},
       {ROW_THEME, LV_SYMBOL_TINT, "Theme"},

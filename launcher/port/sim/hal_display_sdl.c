@@ -1,4 +1,5 @@
 #include "hal_display.h"
+#include "hal_display_color.h"
 #include "hal_display_sim.h"
 
 #include <SDL.h>
@@ -13,10 +14,12 @@ static SDL_Texture *s_texture;
 static uint16_t *s_fb;
 static bool s_inited;
 static uint8_t s_brightness = 100;
+static hal_rgb565_contrast_t s_contrast;
 
 void hal_display_init(void) {
   if (s_inited)
     return;
+  hal_contrast_lut_build(&s_contrast, 100);
 
   int win_w = HAL_DISPLAY_WIDTH * 2;
   int win_h = HAL_DISPLAY_HEIGHT * 2;
@@ -65,7 +68,13 @@ void hal_display_flush(int x1, int y1, int x2, int y2, uint8_t *rgb565) {
   int w = x2 - x1 + 1;
   const uint16_t *src = (const uint16_t *)rgb565;
   for (int y = y1; y <= y2; y++) {
-    memcpy(&s_fb[y * HAL_DISPLAY_WIDTH + x1], src, (size_t)w * 2);
+    uint16_t *dst = &s_fb[y * HAL_DISPLAY_WIDTH + x1];
+    if (s_contrast.identity) {
+      memcpy(dst, src, (size_t)w * 2);
+    } else {
+      for (int x = 0; x < w; x++)
+        dst[x] = hal_contrast_lut_apply(&s_contrast, src[x]);
+    }
     src += w;
   }
 
@@ -81,6 +90,10 @@ void hal_display_set_brightness(uint8_t pct) {
   if (pct > 100)
     pct = 100;
   s_brightness = pct;
+}
+
+void hal_display_set_contrast(uint8_t pct) {
+  hal_contrast_lut_build(&s_contrast, pct);
 }
 
 void hal_display_set_power(bool on) {

@@ -13,7 +13,7 @@ Firmware for **ESPlay Micro** — SD card file browser, audio/text preview, and 
 - **Files** — browse SD card, virtual scroll, delete
 - **Game Emulators** (optional) — integrated [retro-go](https://github.com/canwdev/retro-go-esplay-micro), select a ROM to auto-launch the emulator; see [docs/RETRO-GO.md](docs/RETRO-GO.md)
 - **Preview** — WAV/MP3 (with cover art, lyrics, background playback and a metadata-parsing toggle), BMP/JPG/PNG/GIF images, text (UTF-8 / GB2312) in the file manager
-- **Settings** — brightness, volume, Music Metadata, theme, screen off, keep-on-when-charging, reboot, LCD test
+- **Settings** — brightness, contrast, volume, Music Metadata, theme, screen off, keep-on-when-charging, reboot, LCD test
 - **CJK font** (Vonwaon 12px)
 - **PC Simulator** (optional) — desktop UI development; see [docs/SIMULATOR.md](docs/SIMULATOR.md)
 

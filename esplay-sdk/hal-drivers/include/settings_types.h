@@ -17,6 +17,7 @@ typedef enum Setting {
   SettingMusicMetadata,
   SettingKeepScreenOnCharging,
   SettingSdLogEnabled,
+  SettingContrast,
   SettingMax,
 } Setting;
 
