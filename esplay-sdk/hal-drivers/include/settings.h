@@ -65,6 +65,9 @@ int settings_save_str(Setting setting, const char *value);
 /// Flush pending debounced settings writes to NVS.
 void settings_flush(void);
 
+/// Erase all settings in the application settings namespace.
+int settings_factory_reset(void);
+
 /// Boot application from selected partition slot
 void system_application_set(int slot);
 

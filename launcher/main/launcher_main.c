@@ -13,6 +13,7 @@
 #include "hal_storage.h"
 #include "input_bridge.h"
 #include "platform_mem.h"
+#include "platform_log.h"
 #include "preview_audio.h"
 #include "preview_image_decode.h"
 #include "lvgl.h"
@@ -48,7 +49,7 @@ void app_tick(void) {
 
 #define MAIN_LOOP_MAX_DELAY_ACTIVE_MS 20
 #define MAIN_LOOP_MAX_DELAY_SEMI_MS   50
-#define MAIN_LOOP_MAX_DELAY_OFF_MS    120
+#define MAIN_LOOP_MAX_DELAY_OFF_MS    50
 
 void lvgl_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map) {
   if (!ui_backlight_is_off())
@@ -143,6 +144,9 @@ static void init_lvgl_display(void) {
 
 static void init_ui(void) {
   bool sd_ok = hal_storage_mount();
+  if (sd_ok && ui_settings_sd_log_enabled() &&
+      !platform_log_set_sd_enabled(true))
+    ESP_LOGW(TAG, "SD logging enabled in settings, but log file could not open");
   ESP_LOGI(TAG, "Storage %s", sd_ok ? "mounted" : "mount failed");
   preview_audio_restore_persisted_session();
   ui_home_create();

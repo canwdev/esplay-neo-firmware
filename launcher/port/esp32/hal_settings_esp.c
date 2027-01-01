@@ -25,3 +25,7 @@ int hal_settings_save_str(Setting id, const char *value) {
 void hal_settings_flush(void) {
   settings_flush();
 }
+
+int hal_settings_factory_reset(void) {
+  return settings_factory_reset();
+}

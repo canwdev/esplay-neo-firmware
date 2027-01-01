@@ -8,6 +8,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "sdkconfig.h"
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -61,6 +62,7 @@ static void i2c_master_driver_initialize() {
  * @brief Read keypad state via I2C
  */
 static uint8_t s_last_i2c_data = 0xFF;
+static uint32_t s_i2c_read_failures;
 
 static uint8_t i2c_keypad_read() {
   uint8_t data = 0xFF; // Default high (unpressed)
@@ -69,9 +71,13 @@ static uint8_t i2c_keypad_read() {
 
   esp_err_t err = i2c_master_receive(dev_handle, &data, 1, 10);
   if (err != ESP_OK) {
-    ESP_LOGD(TAG, "I2C read failed: %s", esp_err_to_name(err));
+    s_i2c_read_failures++;
+    if (s_i2c_read_failures == 1 || (s_i2c_read_failures % 100u) == 0)
+      ESP_LOGW(TAG, "I2C keypad read failed (%" PRIu32 "): %s; retaining last state",
+               s_i2c_read_failures, esp_err_to_name(err));
     return s_last_i2c_data;
   }
+  s_i2c_read_failures = 0;
   s_last_i2c_data = data;
   return data;
 }
@@ -137,11 +143,18 @@ static void input_task(void *arg) {
         debounce_history[i] =
             (debounce_history[i] << 1) | (raw_state.values[i] ? 1 : 0);
         uint8_t val = debounce_history[i] & 0x03;
+        uint8_t previous = gamepad_state.values[i];
 
         if (val == 0x00)
           gamepad_state.values[i] = 0;
         else if (val == 0x03)
           gamepad_state.values[i] = 1;
+
+        if (previous != gamepad_state.values[i])
+          ESP_LOGI(TAG, "button[%d] stable=%u raw=%u poll=%u ms", i,
+                   (unsigned)gamepad_state.values[i],
+                   (unsigned)raw_state.values[i],
+                   (unsigned)s_poll_period_ms);
       }
       xSemaphoreGive(xSemaphore);
     }
@@ -159,7 +172,10 @@ void gamepad_set_poll_period_ms(uint32_t period_ms) {
     period_ms = 10;
   if (period_ms > 120)
     period_ms = 120;
-  s_poll_period_ms = period_ms;
+  if (s_poll_period_ms != period_ms) {
+    s_poll_period_ms = period_ms;
+    ESP_LOGI(TAG, "input poll period=%u ms", (unsigned)period_ms);
+  }
 }
 
 void gamepad_read(input_gamepad_state *out_state) {

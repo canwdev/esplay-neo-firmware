@@ -14,6 +14,10 @@ void hal_power_set_screen_off(bool screen_off) {
   (void)screen_off;
 }
 
+bool hal_power_usb_present_raw(void) {
+  return sim_env_flag("LAUNCHER_SIM_BATTERY_PLUGGED") != 0;
+}
+
 bool hal_power_read_battery(hal_battery_t *out) {
   if (!out)
     return false;

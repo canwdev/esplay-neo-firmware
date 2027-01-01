@@ -35,6 +35,13 @@ static void platform_log_init_once(void) {
     setvbuf(s_log_file, NULL, _IONBF, 0);
 }
 
+/* The desktop simulator writes its complete log to launcher_sim.log. */
+bool platform_log_set_sd_enabled(bool enabled) {
+  (void)enabled;
+  platform_log_init_once();
+  return true;
+}
+
 void platform_log(int level, const char *tag, const char *fmt, ...) {
   platform_log_init_once();
 

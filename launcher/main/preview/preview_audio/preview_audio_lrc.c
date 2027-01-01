@@ -68,8 +68,30 @@ static bool parse_uint(const char **cursor, const char *end, uint32_t *value) {
   return true;
 }
 
-/** Parse mm:ss[.fraction] or hh:mm:ss.fraction; fraction is 1-3 digits. */
-static bool parse_clock(const char *begin, const char *end, uint32_t *out_ms) {
+static bool is_hspace(char c) {
+  return c == ' ' || c == '\t';
+}
+
+static bool match_key_colon(const char *line, const char *end,
+                            const char *key, const char **out_after) {
+  if (line >= end || *line++ != '[')
+    return false;
+  size_t n = strlen(key);
+  if ((size_t)(end - line) < n || !ascii_prefix_equal(line, key))
+    return false;
+  const char *p = line + n;
+  while (p < end && is_hspace(*p))
+    p++;
+  if (p >= end || *p != ':')
+    return false;
+  if (out_after)
+    *out_after = p + 1;
+  return true;
+}
+
+/** Parse mm:ss[.fraction] or hh:mm:ss[.fraction]; fraction is 1-3 digits. */
+static bool parse_time_token(const char *begin, const char *end,
+                             bool allow_missing_fraction, uint32_t *out_ms) {
   const char *p = begin;
   uint32_t parts[3] = {0, 0, 0};
   int count = 0;
@@ -81,30 +103,50 @@ static bool parse_clock(const char *begin, const char *end, uint32_t *out_ms) {
       break;
     p++;
   }
-  if ((count != 2 && count != 3) || p >= end || (*p != '.' && *p != ','))
+  if (count != 2 && count != 3)
     return false;
-  p++;
+
   uint32_t fraction = 0;
-  int digits = 0;
-  while (p < end && *p >= '0' && *p <= '9' && digits < 3) {
-    fraction = fraction * 10u + (uint32_t)(*p++ - '0');
-    digits++;
-  }
-  if (digits == 0 || p != end)
+  if (p < end) {
+    if (*p != '.' && *p != ',')
+      return false;
+    p++;
+    int digits = 0;
+    while (p < end && *p >= '0' && *p <= '9' && digits < 3) {
+      fraction = fraction * 10u + (uint32_t)(*p++ - '0');
+      digits++;
+    }
+    if (digits == 0 || p != end)
+      return false;
+    if (digits == 1) fraction *= 100u;
+    else if (digits == 2) fraction *= 10u;
+  } else if (!allow_missing_fraction) {
     return false;
-  if (digits == 1) fraction *= 100u;
-  else if (digits == 2) fraction *= 10u;
+  }
 
   uint32_t hours = count == 3 ? parts[0] : 0;
   uint32_t minutes = count == 3 ? parts[1] : parts[0];
   uint32_t seconds = count == 3 ? parts[2] : parts[1];
   if (seconds >= 60 || (count == 3 && minutes >= 60))
     return false;
-  uint64_t total = ((uint64_t)hours * 3600u + (uint64_t)minutes * 60u + seconds) * 1000u + fraction;
+  uint64_t total = ((uint64_t)hours * 3600u +
+                    (uint64_t)minutes * 60u + seconds) * 1000u + fraction;
   if (total > UINT32_MAX)
     return false;
   *out_ms = (uint32_t)total;
   return true;
+}
+
+static bool parse_clock(const char *begin, const char *end, uint32_t *out_ms) {
+  return parse_time_token(begin, end, true, out_ms);
+}
+
+static bool parse_tag_time(const char *begin, const char *end, uint32_t *out_ms) {
+  while (begin < end && is_hspace(*begin))
+    begin++;
+  while (end > begin && is_hspace(end[-1]))
+    end--;
+  return parse_time_token(begin, end, true, out_ms);
 }
 
 /** Parse an LRC timestamp including brackets, returning the first byte after it. */
@@ -115,57 +157,31 @@ static bool parse_lrc_timestamp(const char *p, const char *end,
   const char *stamp = p;
   while (p < end && *p != ']')
     p++;
-  if (p >= end)
+  if (p >= end || !parse_time_token(stamp, p, true, out_ms))
     return false;
-  const char *fraction = stamp;
-  while (fraction < p && *fraction != '.' && *fraction != ',')
-    fraction++;
-  if (fraction < p) {
-    if (!parse_clock(stamp, p, out_ms))
-      return false;
-  } else {
-    uint32_t parts[3] = {0, 0, 0};
-    int count = 0;
-    const char *cursor = stamp;
-    while (count < 3) {
-      if (!parse_uint(&cursor, p, &parts[count]))
-        return false;
-      count++;
-      if (cursor >= p)
-        break;
-      if (*cursor++ != ':')
-        return false;
-    }
-    if ((count != 2 && count != 3) || cursor != p)
-      return false;
-    uint32_t hours = count == 3 ? parts[0] : 0;
-    uint32_t minutes = count == 3 ? parts[1] : parts[0];
-    uint32_t seconds = count == 3 ? parts[2] : parts[1];
-    if (seconds >= 60 || (count == 3 && minutes >= 60))
-      return false;
-    uint64_t total = ((uint64_t)hours * 3600u +
-                      (uint64_t)minutes * 60u + seconds) * 1000u;
-    if (total > UINT32_MAX)
-      return false;
-    *out_ms = (uint32_t)total;
-  }
   *out_after = p + 1;
   return true;
 }
 
 static bool parse_lrc_offset(const char *line, const char *end, int32_t *offset_ms) {
-  static const char prefix[] = "[offset:";
-  if ((size_t)(end - line) < sizeof(prefix) - 1 ||
-      !ascii_prefix_equal(line, prefix))
+  const char *p = NULL;
+  if (!match_key_colon(line, end, "offset", &p))
     return false;
-  const char *p = line + sizeof(prefix) - 1;
+  while (p < end && is_hspace(*p))
+    p++;
   bool negative = false;
   if (p < end && (*p == '+' || *p == '-')) {
     negative = *p == '-';
     p++;
   }
+  while (p < end && is_hspace(*p))
+    p++;
   uint32_t value = 0;
-  if (!parse_uint(&p, end, &value) || p >= end || *p != ']')
+  if (!parse_uint(&p, end, &value))
+    return false;
+  while (p < end && is_hspace(*p))
+    p++;
+  if (p >= end || *p != ']')
     return false;
   if (value > INT32_MAX)
     value = INT32_MAX;
@@ -175,32 +191,35 @@ static bool parse_lrc_offset(const char *line, const char *end, int32_t *offset_
 
 static bool is_lrc_metadata_line(const char *line, const char *end) {
   static const char *const names[] = {
-    "[ar:", "[ti:", "[al:", "[by:", "[tool:", "[length:", "[ve:",
+    "ar", "ti", "al", "au", "by", "re", "ve", "length", "tool",
+    "offset", "encoding", "id", "la", "lr", "kana", "language",
   };
   for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
-    size_t n = strlen(names[i]);
-    if ((size_t)(end - line) >= n && ascii_prefix_equal(line, names[i]))
+    if (match_key_colon(line, end, names[i], NULL))
       return true;
   }
   return false;
 }
 
-static size_t strip_inline_time_tags(char *s) {
-  char *src = s;
-  char *dst = s;
-  while (*src) {
-    if (*src == '<') {
-      const char *close = strchr(src + 1, '>');
+/** Strip inline word timestamps like <00:01.00> and [00:01.00] from text. */
+static size_t strip_inline_time_tags(char *begin, char *end) {
+  char *src = begin;
+  char *dst = begin;
+  while (src < end) {
+    if (*src == '<' || *src == '[') {
+      char closing = *src == '<' ? '>' : ']';
+      char *close = src + 1;
+      while (close < end && *close != closing)
+        close++;
       uint32_t ignored = 0;
-      if (close && parse_clock(src + 1, close, &ignored)) {
-        src = (char *)close + 1;
+      if (close < end && parse_tag_time(src + 1, close, &ignored)) {
+        src = close + 1;
         continue;
       }
     }
     *dst++ = *src++;
   }
-  *dst = '\0';
-  return (size_t)(dst - s);
+  return (size_t)(dst - begin);
 }
 
 static void add_line(uint32_t time_ms, const char *text, size_t text_len) {
@@ -304,8 +323,6 @@ void preview_audio_lrc_parse(const char *lyrics) {
     memmove(s_raw, s_raw + 3, raw_len - 2);
     raw_len -= 3;
   }
-  strip_inline_time_tags(s_raw);
-  raw_len = strlen(s_raw);
 
   int32_t offset_ms = 0;
   size_t pos = 0;
@@ -346,12 +363,13 @@ void preview_audio_lrc_parse(const char *lyrics) {
       continue;
     while (cursor < end && (*cursor == ' ' || *cursor == '\t'))
       cursor++;
-    size_t text_len = (size_t)(end - cursor);
+    char *text = (char *)cursor;
+    size_t text_len = strip_inline_time_tags(text, (char *)end);
     for (int i = 0; i < stamp_count && s_count < LRC_MAX_LINES; i++) {
       int64_t adjusted = (int64_t)stamps[i] + offset_ms;
       if (adjusted < 0) adjusted = 0;
       if (adjusted > UINT32_MAX) adjusted = UINT32_MAX;
-      add_line((uint32_t)adjusted, cursor, text_len);
+      add_line((uint32_t)adjusted, text, text_len);
     }
   }
 
@@ -372,7 +390,9 @@ void preview_audio_lrc_parse(const char *lyrics) {
         line++;
       if (is_lrc_metadata_line(line, end) || parse_lrc_offset(line, end, &offset_ms))
         continue;
-      add_line(0, line, (size_t)(end - line));
+      char *text = (char *)line;
+      size_t text_len = strip_inline_time_tags(text, (char *)end);
+      add_line(0, text, text_len);
     }
   }
   if (s_count >= LRC_MAX_LINES)
@@ -488,6 +508,16 @@ void preview_audio_lrc_parse_vtt(const char *vtt) {
           while (close < cue_line_end && s_raw[close] != '>')
             close++;
           if (close < cue_line_end) {
+            i = close;
+            continue;
+          }
+        } else if (s_raw[i] == '[') {
+          size_t close = i + 1;
+          while (close < cue_line_end && s_raw[close] != ']')
+            close++;
+          uint32_t ignored = 0;
+          if (close < cue_line_end &&
+              parse_tag_time(s_raw + i + 1, s_raw + close, &ignored)) {
             i = close;
             continue;
           }

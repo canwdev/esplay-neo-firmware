@@ -12,4 +12,6 @@ typedef struct {
 
 void hal_power_init(void);
 bool hal_power_read_battery(hal_battery_t *out);
+/** Read the raw USB VBUS-detect pin (no debounce). */
+bool hal_power_usb_present_raw(void);
 void hal_power_set_screen_off(bool screen_off);

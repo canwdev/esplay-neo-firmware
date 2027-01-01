@@ -86,7 +86,7 @@
   - 真熄屏状态下仅在防抖后的“未插电 → 插电”边沿唤醒一次，不做每秒电平轮询唤醒。
   - `ui_backlight_refresh_timeout()` 只刷新已亮屏幕的超时，不再把熄屏/半熄屏直接切回亮屏。
 - `launcher/main/input_bridge.c`
-  - 熄屏/半熄屏唤醒要求同一按键在两次轮询中保持按下（暗屏轮询约 100ms），过滤短时 GPIO/I2C 干扰；唤醒后仍吞掉首次按键。
+  - 熄屏/半熄屏唤醒在底层手柄两次一致采样防抖后立即响应，不再叠加应用层第二次轮询确认；唤醒后仍吞掉首次按键。
 - `launcher/main/ui_chrome.c`
   - 充电中显示充电符号；充满时显示满电图标。
 - `launcher/main/ui_settings.c`
@@ -143,9 +143,9 @@ cmake --build build --config Release --target launcher_sim
 ### 6.2 当前省电调度
 
 - LVGL tick 使用 `lv_tick_set_cb()` 读取系统时间，不再使用 10ms 周期 `esp_timer` 中断。
-- 游戏手柄底层轮询随状态调整：亮屏 10ms、半熄屏 50ms、真熄屏 120ms；主循环同步采用 20/50/120ms 节拍。
+- 游戏手柄底层轮询随状态调整：亮屏 10ms、半熄屏/真熄屏 50ms；主循环同步采用 20/50/50ms 节拍。真熄屏从 120ms 缩短到 50ms，以提高短按唤醒可靠性。
 - 真熄屏时主循环跳过 `lv_timer_handler()`，因此停止 LVGL 渲染/动画/UI 定时器；输入与音频会话仍以低频节拍处理，保障唤醒及自动切歌。
-- 电池监控亮屏每秒运行，真熄屏未插电时每 5 秒运行、USB 在位时每秒运行。
+- 电池监控亮屏每秒运行，真熄屏未插电时每 5 秒运行、USB 在位时每秒运行；SD 活动会即时通知监控任务，并在 BUSY 保持窗口内以 50ms 节拍维护状态灯闪烁。
 - `audio_meta` worker 使用事件量同步，无请求或等待亮屏时阻塞，不再 20ms 空轮询。
 - ILI9341 真熄屏进入 Display Off + Sleep In；DFS 上限 160MHz、下限 80MHz。屏幕亮着或半熄屏时持有 `ESP_PM_NO_LIGHT_SLEEP`，只有真熄屏才允许 Tickless Idle 自动 light sleep，避免可见背光期间睡眠导致闪烁。
 
@@ -159,13 +159,13 @@ cmake --build build --config Release --target launcher_sim
 - **P0-2 消灭高频空转与无效周期中断**（已实现）
   - `lv_tick_set_cb()` 取代周期 esp_timer；元数据 worker 改事件阻塞；手柄与电池监控按屏幕状态动态降频。
 - **P0-3 真熄屏冻结 LVGL 刷新与 UI 定时器**（已实现）
-  - 真熄屏不再调用 `lv_timer_handler()`；暗屏输入/插电/音频会话由 120ms 主循环节拍处理；唤醒路径恢复 LVGL 并 invalidate 全屏。
+  - 真熄屏不再调用 `lv_timer_handler()`；暗屏输入/插电/音频会话由 50ms 主循环节拍处理；唤醒路径恢复 LVGL 并 invalidate 全屏。
 - **P1-1 开启 `CONFIG_PM_ENABLE` 与 DFS**（已实现）
   - `sdkconfig.defaults` 启用 PM；运行时配置 max 160MHz / min 80MHz；图像解码期间申请 CPU_FREQ_MAX 锁。
 - **P1-2 音乐长时间暂停自动挂起（Audio Suspend）**（已实现，待真机听测）
   - 短暂停维持静音；超过 30 秒或熄屏暂停超过 15 秒后，安全点 fade/drain、teardown I2S、关闭文件并阻塞音频任务；恢复时重开并 seek 到记录位置后淡入。
 - **P1-3 Tickless Idle + Auto Light Sleep**（已实现）
-  - `CONFIG_FREERTOS_USE_TICKLESS_IDLE=y`、`CONFIG_PM_ENABLE=y` 与 `light_sleep_enable=true`；亮屏/半熄屏持有 `ESP_PM_NO_LIGHT_SLEEP`，真熄屏释放锁；手柄扫描 120ms，支持扩展芯片按键周期唤醒。
+  - `CONFIG_FREERTOS_USE_TICKLESS_IDLE=y`、`CONFIG_PM_ENABLE=y` 与 `light_sleep_enable=true`；亮屏/半熄屏持有 `ESP_PM_NO_LIGHT_SLEEP`，真熄屏释放锁；真熄屏手柄扫描 50ms，支持扩展芯片按键周期唤醒。
 - **P2-1 超长空闲自动 Deep Sleep**（按用户要求不做）
 - **P2-2 插电充电低功耗模式**（按用户要求不做）
 - **P3-1 避免无效 SD/UI 活动**（已实现）

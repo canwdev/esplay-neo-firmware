@@ -8,6 +8,7 @@
 #include "ui_screen_test.h"
 #include "ui_settings.h"
 #include "ui_backlight.h"
+#include "platform_log.h"
 #include <string.h>
 
 static input_gamepad_state s_last;
@@ -17,11 +18,15 @@ static bool s_sample_valid;
 static bool s_block_enter_until_a_release;
 static bool s_swallow_until_all_released;
 static bool s_wake_candidate_active;
-static input_gamepad_state s_wake_candidate_gp;
+static uint32_t s_wake_candidate_mask;
+static uint32_t s_wake_candidate_start_ms;
+static uint32_t s_last_dark_idle_log_ms;
 
 #define INPUT_POLL_MS_ACTIVE 10
 #define INPUT_POLL_MS_SEMI_OFF 50
-#define INPUT_POLL_MS_OFF 120
+#define INPUT_POLL_MS_OFF 50
+#define INPUT_WAKE_CONFIRM_MS 50
+#define INPUT_WAKE_IDLE_LOG_INTERVAL_MS 30000
 
 void input_bridge_block_enter_until_release(void) {
   s_block_enter_until_a_release = true;
@@ -40,13 +45,22 @@ static bool input_any_pressed(const input_gamepad_state *gp) {
   return false;
 }
 
-static bool input_same_pressed(const input_gamepad_state *a,
-                               const input_gamepad_state *b) {
+static uint32_t input_pressed_mask(const input_gamepad_state *gp) {
+  uint32_t mask = 0;
   for (int i = 0; i < GAMEPAD_INPUT_MAX; i++) {
-    if ((a->values[i] != 0) != (b->values[i] != 0))
-      return false;
+    if (gp->values[i] == 1)
+      mask |= (1u << i);
   }
-  return true;
+  return mask;
+}
+
+static uint32_t input_pressed_edge_mask(const input_gamepad_state *gp) {
+  uint32_t mask = 0;
+  for (int i = 0; i < GAMEPAD_INPUT_MAX; i++) {
+    if (input_edge(gp, i))
+      mask |= (1u << i);
+  }
+  return mask;
 }
 
 static void input_bridge_sync_poll_period(void) {
@@ -70,38 +84,65 @@ static void input_poll_once(void) {
   bool any_pressed = input_any_pressed(&gp);
 
   /* Handle global backlight logic. */
-  bool any_edge = false;
-  for (int i = 0; i < GAMEPAD_INPUT_MAX; i++) {
-    if (input_edge(&gp, i)) {
-      any_edge = true;
-      break;
-    }
-  }
+  uint32_t pressed_mask = input_pressed_mask(&gp);
+  uint32_t edge_mask = input_pressed_edge_mask(&gp);
 
   if (!ui_backlight_is_on()) {
-    bool woke = false;
-    if (s_wake_candidate_active) {
-      /* Require the key to stay pressed across two poll ticks so a short
-       * electrical/I2C glitch cannot wake the backlight by itself. */
-      if (any_pressed && input_same_pressed(&gp, &s_wake_candidate_gp))
-        woke = true;
+    /* Hardware input is already debounced. Confirm only the initiating key
+     * for one more poll interval; other keys changing must not cancel wake. */
+    if (!any_pressed) {
+      if (s_wake_candidate_active)
+        platform_log(PLATFORM_LOG_WARN, "input_wake",
+                     "candidate cancelled: released mask=0x%08lx",
+                     (unsigned long)s_wake_candidate_mask);
       s_wake_candidate_active = false;
-    }
-
-    if (!woke && any_edge) {
+      uint32_t now = lv_tick_get();
+      if (s_last_dark_idle_log_ms == 0 ||
+          lv_tick_elaps(s_last_dark_idle_log_ms) >=
+              INPUT_WAKE_IDLE_LOG_INTERVAL_MS) {
+        s_last_dark_idle_log_ms = now ? now : 1;
+        platform_log(PLATFORM_LOG_INFO, "input_wake",
+                     "dark poll idle screen=%s period=%u ms",
+                     ui_backlight_is_off() ? "off" : "dim",
+                     (unsigned)(ui_backlight_is_off() ? INPUT_POLL_MS_OFF
+                                                     : INPUT_POLL_MS_SEMI_OFF));
+      }
+    } else if (!s_wake_candidate_active && edge_mask != 0) {
       s_wake_candidate_active = true;
-      s_wake_candidate_gp = gp;
-      s_last = gp;
-      s_last_valid = true;
-      ui_backlight_process();
-      input_bridge_sync_poll_period();
-      return;
+      s_wake_candidate_mask = edge_mask;
+      s_wake_candidate_start_ms = lv_tick_get();
+      platform_log(PLATFORM_LOG_INFO, "input_wake",
+                   "candidate start mask=0x%08lx screen=%s",
+                   (unsigned long)edge_mask,
+                   ui_backlight_is_off() ? "off" : "dim");
+    } else if (s_wake_candidate_active &&
+               (pressed_mask & s_wake_candidate_mask) == 0) {
+      platform_log(PLATFORM_LOG_WARN, "input_wake",
+                   "candidate changed mask=0x%08lx now=0x%08lx",
+                   (unsigned long)s_wake_candidate_mask,
+                   (unsigned long)pressed_mask);
+      s_wake_candidate_active = false;
+      if (edge_mask != 0) {
+        s_wake_candidate_active = true;
+        s_wake_candidate_mask = edge_mask;
+        s_wake_candidate_start_ms = lv_tick_get();
+        platform_log(PLATFORM_LOG_INFO, "input_wake",
+                     "candidate restart mask=0x%08lx",
+                     (unsigned long)edge_mask);
+      }
     }
 
-    if (woke) {
+    if (s_wake_candidate_active &&
+        (pressed_mask & s_wake_candidate_mask) != 0 &&
+        lv_tick_elaps(s_wake_candidate_start_ms) >= INPUT_WAKE_CONFIRM_MS) {
+      platform_log(PLATFORM_LOG_INFO, "input_wake",
+                   "wake accepted mask=0x%08lx held_ms=%lu screen=%s",
+                   (unsigned long)s_wake_candidate_mask,
+                   (unsigned long)lv_tick_elaps(s_wake_candidate_start_ms),
+                   ui_backlight_is_off() ? "off" : "dim");
       ui_backlight_set_on(true);
       s_swallow_until_all_released = true;
-      /* Swallow the wake-up key press. */
+      s_wake_candidate_active = false;
       s_last = gp;
       s_last_valid = true;
       ui_backlight_process();
@@ -109,7 +150,7 @@ static void input_poll_once(void) {
       return;
     }
 
-    if (any_pressed || s_wake_candidate_active) {
+    if (any_pressed) {
       ui_backlight_process();
       input_bridge_sync_poll_period();
       if (preview_is_active())
@@ -225,7 +266,9 @@ void input_bridge_init(void) {
   memset(&s_sample, 0, sizeof(s_sample));
   s_swallow_until_all_released = false;
   s_wake_candidate_active = false;
-  memset(&s_wake_candidate_gp, 0, sizeof(s_wake_candidate_gp));
+  s_wake_candidate_mask = 0;
+  s_wake_candidate_start_ms = 0;
+  s_last_dark_idle_log_ms = 0;
   input_bridge_sync_poll_period();
 }
 

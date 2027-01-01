@@ -35,7 +35,9 @@ typedef enum {
   ROW_THEME,
   ROW_BACKLIGHT_TIMEOUT,
   ROW_KEEP_ON_CHARGING,
+  ROW_SD_LOGGING,
   ROW_RESTART,
+  ROW_FACTORY_RESET,
   ROW_SCREEN_TEST,
   ROW_COUNT
 } settings_row_t;
@@ -54,6 +56,9 @@ static int32_t s_music_metadata = 1;
 static int32_t s_theme = 0;
 static int32_t s_backlight_timeout = 30;
 static int32_t s_keep_on_charging = 1;
+static int32_t s_sd_logging_enabled;
+static bool s_factory_reset_armed;
+static bool s_factory_reset_failed;
 static ui_chrome_t s_chrome;
 static input_repeat_state_t s_nav_repeat;
 
@@ -100,6 +105,21 @@ static void settings_save_metadata(void) {
 static void settings_save_keep_on_charging(void) {
   hal_settings_save(SettingKeepScreenOnCharging, s_keep_on_charging);
   ui_backlight_set_keep_on_charging(s_keep_on_charging != 0);
+}
+
+static bool settings_save_sd_logging(void) {
+  bool enabled = s_sd_logging_enabled != 0;
+  if (!platform_log_set_sd_enabled(enabled)) {
+    platform_log(PLATFORM_LOG_WARN, TAG,
+                 "Could not enable SD logging; check SD card availability");
+    return false;
+  }
+  hal_settings_save(SettingSdLogEnabled, s_sd_logging_enabled);
+  if (enabled)
+    platform_log(PLATFORM_LOG_INFO, TAG, "SD logging enabled");
+  else
+    platform_log(PLATFORM_LOG_INFO, TAG, "SD logging disabled");
+  return true;
 }
 
 static void settings_save_theme(void) {
@@ -154,6 +174,18 @@ static void settings_update_row_label(settings_row_t row) {
                        s_keep_on_charging ? "Stay On While Plugged: On"
                                           : "Stay On While Plugged: Off");
     break;
+  case ROW_SD_LOGGING:
+    settings_label_set(s_row_labels[row],
+                       s_sd_logging_enabled ? "SD Logging: On"
+                                            : "SD Logging: Off");
+    break;
+  case ROW_FACTORY_RESET:
+    settings_label_set(s_row_labels[row],
+                       s_factory_reset_armed
+                           ? "Click again to do factory reset."
+                           : (s_factory_reset_failed ? "Factory reset failed"
+                                                     : "Factory Reset"));
+    break;
   default:
     break;
   }
@@ -168,6 +200,8 @@ static void settings_update_row_labels(void) {
   settings_update_row_label(ROW_THEME);
   settings_update_row_label(ROW_BACKLIGHT_TIMEOUT);
   settings_update_row_label(ROW_KEEP_ON_CHARGING);
+  settings_update_row_label(ROW_SD_LOGGING);
+  settings_update_row_label(ROW_FACTORY_RESET);
 }
 
 static lv_obj_t *settings_focused_obj(void) {
@@ -193,7 +227,8 @@ static const input_repeat_config_t *settings_adjust_repeat_for_obj(lv_obj_t *obj
   if (row == ROW_BRIGHTNESS || row == ROW_VOLUME)
     return &s_settings_adjust_repeat;
   if (row == ROW_METADATA || row == ROW_THEME ||
-      row == ROW_BACKLIGHT_TIMEOUT || row == ROW_KEEP_ON_CHARGING)
+      row == ROW_BACKLIGHT_TIMEOUT || row == ROW_KEEP_ON_CHARGING ||
+      row == ROW_SD_LOGGING)
     return &s_settings_discrete_repeat;
   return NULL;
 }
@@ -285,7 +320,37 @@ static bool settings_adjust_obj(lv_obj_t *obj, int delta, int scale) {
     settings_update_row_label(ROW_KEEP_ON_CHARGING);
     return true;
   }
+  if (row == ROW_SD_LOGGING) {
+    int32_t previous = s_sd_logging_enabled;
+    s_sd_logging_enabled = (delta > 0) ? 1 : 0;
+    if (!settings_save_sd_logging())
+      s_sd_logging_enabled = previous;
+    settings_update_row_label(ROW_SD_LOGGING);
+    return true;
+  }
   return false;
+}
+
+static void settings_factory_reset_activate(void) {
+  if (!s_factory_reset_armed) {
+    s_factory_reset_armed = true;
+    s_factory_reset_failed = false;
+    platform_log(PLATFORM_LOG_INFO, TAG,
+                 "Factory reset armed; select again to confirm");
+    settings_update_row_label(ROW_FACTORY_RESET);
+    return;
+  }
+
+  s_factory_reset_armed = false;
+  platform_log(PLATFORM_LOG_WARN, TAG, "Factory reset confirmed");
+  if (hal_settings_factory_reset() == 0) {
+    hal_system_reboot();
+    return;
+  }
+
+  s_factory_reset_failed = true;
+  platform_log(PLATFORM_LOG_ERROR, TAG, "Factory reset failed");
+  settings_update_row_label(ROW_FACTORY_RESET);
 }
 
 static bool settings_activate_obj(lv_obj_t *obj) {
@@ -307,8 +372,20 @@ static bool settings_activate_obj(lv_obj_t *obj) {
     settings_update_row_label(ROW_KEEP_ON_CHARGING);
     return true;
   }
+  if (row == ROW_SD_LOGGING) {
+    int32_t previous = s_sd_logging_enabled;
+    s_sd_logging_enabled = !s_sd_logging_enabled;
+    if (!settings_save_sd_logging())
+      s_sd_logging_enabled = previous;
+    settings_update_row_label(ROW_SD_LOGGING);
+    return true;
+  }
   if (row == ROW_RESTART) {
     hal_system_reboot();
+    return true;
+  }
+  if (row == ROW_FACTORY_RESET) {
+    settings_factory_reset_activate();
     return true;
   }
   if (row == ROW_SCREEN_TEST) {
@@ -371,8 +448,13 @@ static void settings_row_event_handler(lv_event_t *e) {
     settings_sync_focus_row_from_obj(obj);
     return;
   }
-  if (code == LV_EVENT_DEFOCUSED)
+  if (code == LV_EVENT_DEFOCUSED) {
+    if (obj == s_row_btns[ROW_FACTORY_RESET] && s_factory_reset_armed) {
+      s_factory_reset_armed = false;
+      settings_update_row_label(ROW_FACTORY_RESET);
+    }
     return;
+  }
 
   if (code == LV_EVENT_KEY) {
     uint32_t key = lv_indev_get_key(lv_indev_get_act());
@@ -425,6 +507,10 @@ static void settings_add_info_block(lv_obj_t *parent, const char *title,
   ui_theme_style_label_primary(b);
 }
 
+bool ui_settings_sd_log_enabled(void) {
+  return s_sd_logging_enabled != 0;
+}
+
 static int32_t settings_migrate_theme(int32_t theme) {
   if (theme >= 0 && theme < UI_THEME_COUNT)
     return theme;
@@ -447,6 +533,8 @@ void ui_settings_detach_ui(void) {
   memset(s_row_btns, 0, sizeof(s_row_btns));
   memset(s_row_labels, 0, sizeof(s_row_labels));
   s_scroll = NULL;
+  s_factory_reset_armed = false;
+  s_factory_reset_failed = false;
   input_repeat_reset(&s_nav_repeat);
 }
 
@@ -463,15 +551,18 @@ void ui_settings_load_persisted(void) {
     s_music_metadata = 1;
   if (hal_settings_load(SettingKeepScreenOnCharging, &s_keep_on_charging) != 0)
     s_keep_on_charging = 1;
+  if (hal_settings_load(SettingSdLogEnabled, &s_sd_logging_enabled) != 0)
+    s_sd_logging_enabled = 0;
   if (s_music_metadata)
     s_music_metadata = 1;
   else
     s_music_metadata = 0;
   s_keep_on_charging = s_keep_on_charging ? 1 : 0;
+  s_sd_logging_enabled = s_sd_logging_enabled ? 1 : 0;
   s_theme = settings_migrate_theme(s_theme);
 
-  if (s_brightness < 10)
-    s_brightness = 10;
+  if (s_brightness < 1)
+    s_brightness = 1;
   if (s_brightness > 100)
     s_brightness = 100;
   if (s_volume < 0)
@@ -552,7 +643,9 @@ void ui_settings_create(void) {
       {ROW_THEME, LV_SYMBOL_TINT, "Theme"},
       {ROW_BACKLIGHT_TIMEOUT, LV_SYMBOL_EYE_OPEN, "Screen Off"},
       {ROW_KEEP_ON_CHARGING, LV_SYMBOL_CHARGE, "Stay On While Plugged"},
+      {ROW_SD_LOGGING, LV_SYMBOL_LIST, "SD Logging"},
       {ROW_RESTART, LV_SYMBOL_REFRESH, "Reboot"},
+      {ROW_FACTORY_RESET, LV_SYMBOL_WARNING, "Factory Reset"},
       {ROW_SCREEN_TEST, LV_SYMBOL_IMAGE, "Screen Test"},
   };
   for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {

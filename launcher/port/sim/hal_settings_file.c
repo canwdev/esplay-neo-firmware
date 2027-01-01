@@ -3,6 +3,7 @@
 #include "platform_log.h"
 
 #include <stdbool.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -233,4 +234,10 @@ int hal_settings_save_str(Setting id, const char *value) {
 }
 
 void hal_settings_flush(void) {
+}
+
+int hal_settings_factory_reset(void) {
+  if (remove(s_path) == 0 || errno == ENOENT)
+    return 0;
+  return -1;
 }

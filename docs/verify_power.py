@@ -130,7 +130,7 @@ def test_plugged_stays_semi_off(exe):
         4.5,
     )
     errors = []
-    if "Backlight semi-off (10%, plugged" not in log:
+    if "Backlight semi-off (1%, plugged" not in log:
         errors.append("插电在位时未进入半熄屏")
     if "Backlight OFF" in log:
         errors.append("插电在位时错误进入真熄屏")

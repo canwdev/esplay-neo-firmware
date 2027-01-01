@@ -51,13 +51,13 @@ static esp_timer_handle_t s_commit_timer;
 static KeyType settings_types[SettingMax] = {
     TypeInt, TypeInt, TypeInt, TypeStr, TypeInt, TypeInt,
     TypeInt, TypeInt, TypeInt, TypeInt, TypeStr, TypeInt,
-    TypeInt, TypeInt};
+    TypeInt, TypeInt, TypeInt};
 
 static const char *settings_keys[SettingMax] = {
     "volume",      "backlight", "playmode", "rom_name",
     "scale",       "wifi",      "scale_alg","ui_theme",
     "bl_timeout",  "music_arm", "music_path", "eq_preset",
-    "music_meta",  "keep_chg_on"};
+    "music_meta",  "keep_chg_on", "sd_log"};
 
 /**********************
  * GLOBAL FUNCTIONS
@@ -76,6 +76,25 @@ void settings_flush(void) {
     return;
   if (nvs_commit(handle) == ESP_OK)
     s_dirty = false;
+}
+
+int settings_factory_reset(void) {
+  if (s_commit_timer)
+    esp_timer_stop(s_commit_timer);
+  settings_flush();
+
+  esp_err_t err = nvs_erase_all(handle);
+  if (err != ESP_OK)
+    return -1;
+  err = nvs_commit(handle);
+  if (err != ESP_OK)
+    return -1;
+
+  s_dirty = false;
+  memset(s_int_cache_valid, 0, sizeof(s_int_cache_valid));
+  memset(s_last_str, 0, sizeof(s_last_str));
+  s_last_str_setting = -1;
+  return 0;
 }
 
 static void settings_mark_dirty(void) {

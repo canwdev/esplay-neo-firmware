@@ -10,6 +10,10 @@ void hal_power_set_screen_off(bool screen_off) {
   battery_monitor_screen_off_set(screen_off);
 }
 
+bool hal_power_usb_present_raw(void) {
+  return usb_present_raw();
+}
+
 bool hal_power_read_battery(hal_battery_t *out) {
   if (!out)
     return false;

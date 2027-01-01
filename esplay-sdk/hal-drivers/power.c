@@ -65,6 +65,8 @@ static uint32_t power_now_ms(void) {
 void system_activity_notify(void) {
   s_activity_last_ms = power_now_ms();
   s_activity_seen = true;
+  if (s_battery_monitor_task)
+    xTaskNotifyGive(s_battery_monitor_task);
 }
 
 // ADC Handles for 5.5.1
@@ -108,7 +110,7 @@ void esplay_system_init() {
 
 void system_led_set(int state) { gpio_set_level(LED1, state); }
 
-static bool usb_present_raw(void) {
+bool usb_present_raw(void) {
   // Keep the board's existing polarity: high means USB/VBUS is present.
   return gpio_get_level(USB_PLUG_PIN) != 0;
 }
@@ -248,8 +250,11 @@ static void battery_monitor_task(void *pvParameters) {
       led = false;
     }
     system_led_set(led ? 1 : 0);
-    uint32_t poll_ms = s_screen_off ? (s_usb_present ? 1000u : 5000u)
-                                    : 1000u;
+    /* SD activity is brief and can happen between the slow battery checks.
+     * Wake promptly on activity, then keep the LED phase accurate while busy. */
+    uint32_t poll_ms = busy ? 50u
+                            : (s_screen_off ? (s_usb_present ? 1000u : 5000u)
+                                            : 1000u);
     ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(poll_ms));
   }
 }

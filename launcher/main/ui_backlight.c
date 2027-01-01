@@ -9,8 +9,9 @@
 static const char *TAG = "ui_backlight";
 
 #define BACKLIGHT_TIMEOUT_DEFAULT 30000
-#define BACKLIGHT_DIM_PCT 10
+#define BACKLIGHT_DIM_PCT 1
 #define BACKLIGHT_PRE_OFF_MS 1000
+#define BACKLIGHT_USB_WAKE_STABLE_MS 3000
 
 typedef enum {
   BACKLIGHT_STATE_ON = 0,
@@ -27,8 +28,8 @@ static uint8_t s_restore_brightness = 70;
 static int32_t s_timeout_ms = BACKLIGHT_TIMEOUT_DEFAULT;
 static bool s_keep_on_charging = true;
 static bool s_plugged_cached = false;
-static bool s_last_plugged = false;
 static uint32_t s_plugged_check_ms = 0;
+static uint32_t s_usb_raw_since_ms = 0;
 
 static uint8_t backlight_dim_pct(void) {
   return (s_restore_brightness < BACKLIGHT_DIM_PCT)
@@ -76,6 +77,7 @@ void ui_backlight_set_on(bool on) {
     if (s_state != BACKLIGHT_STATE_ON) {
       bool was_off = (s_state == BACKLIGHT_STATE_OFF);
       s_state = BACKLIGHT_STATE_ON;
+      s_usb_raw_since_ms = 0;
       hal_audio_set_screen_off(false);
       if (was_off)
         hal_display_set_power(true);
@@ -94,6 +96,7 @@ void ui_backlight_set_on(bool on) {
 
   if (s_state != BACKLIGHT_STATE_OFF) {
     s_state = BACKLIGHT_STATE_OFF;
+    s_usb_raw_since_ms = 0;
     hal_display_set_brightness(0);
     hal_display_set_power(false);
     hal_audio_set_screen_off(true);
@@ -182,25 +185,38 @@ static void backlight_process_pre_off(void) {
 
 void ui_backlight_process(void) {
   bool plugged = backlight_plugged();
-  bool plugged_edge = plugged && !s_last_plugged;
+  uint32_t now = lv_tick_get();
 
   if (s_state == BACKLIGHT_STATE_OFF) {
-    /* Only a stable unplug -> plug transition wakes a dark screen. A stale
-     * or noisy charger-full flag must not keep lighting the panel. */
-    s_last_plugged = plugged;
-    if (s_keep_on_charging && plugged_edge)
+    /* Sample the raw VBUS pin on every dark poll (50ms) and require it to stay
+     * continuously high. Sparse debounced charger samples can latch a noisy
+     * VBUS glitch as "plugged" for several seconds and falsely wake the panel. */
+    bool raw_usb = hal_power_usb_present_raw();
+    if (raw_usb) {
+      if (s_usb_raw_since_ms == 0)
+        s_usb_raw_since_ms = now ? now : 1;
+    } else {
+      s_usb_raw_since_ms = 0;
+    }
+    bool usb_stable = raw_usb && s_usb_raw_since_ms != 0 &&
+                      lv_tick_elaps(s_usb_raw_since_ms) >=
+                          BACKLIGHT_USB_WAKE_STABLE_MS;
+    if (s_keep_on_charging && usb_stable) {
+      platform_log(PLATFORM_LOG_INFO, TAG,
+                   "Backlight wake: continuous USB present for %d ms",
+                   (int)lv_tick_elaps(s_usb_raw_since_ms));
       ui_backlight_set_on(true);
+    }
     return;
   }
 
+  s_usb_raw_since_ms = 0;
+
   if (s_state == BACKLIGHT_STATE_SEMI_OFF_PLUGGED) {
-    s_last_plugged = plugged;
     if (!(s_keep_on_charging && plugged))
       ui_backlight_set_on(false);
     return;
   }
-
-  s_last_plugged = plugged;
 
   if (s_state == BACKLIGHT_STATE_SEMI_OFF_PRE_OFF) {
     backlight_process_pre_off();
@@ -232,5 +248,6 @@ void ui_backlight_set_timeout(int32_t seconds) {
 void ui_backlight_set_keep_on_charging(bool enabled) {
   s_keep_on_charging = enabled;
   s_plugged_check_ms = 0;
+  s_usb_raw_since_ms = 0;
   s_last_activity_ms = lv_tick_get();
 }

@@ -3,7 +3,8 @@
 
 使用 `LAUNCHER_SIM_AUTOPLAY` 注入按键脚本，在无窗口（SDL dummy）环境下跑完整流程：
 主页 -> 文件管理 -> 文本预览（翻页/返回）-> BMP 预览 -> 音频预览（暂停/后台）
--> 返回主页 -> 设置（切换主题）-> 屏幕测试（含 Gamut 懒构建）-> 返回主页 -> 再次进入文件管理。
+-> 返回主页 -> 设置（切换主题、开关 SD 日志）-> Factory Reset 原地确认提示后取消
+-> 返回主页 -> 再次进入文件管理。
 
 脚本只依赖 Python 标准库；需要先构建 launcher_sim：
   cmake --build launcher/sim/build --config Release
@@ -63,29 +64,33 @@ ACTIONS = [
     (23300, "RIGHT", True), (23420, "RIGHT", False),
     (23900, "RIGHT", True), (24020, "RIGHT", False),
     (24500, "LEFT", True), (24620, "LEFT", False),
-    # Theme -> Screen Off -> Stay On While Plugged -> Reboot -> Screen Test
+    # Theme -> Screen Off -> Stay On While Plugged -> SD Logging (toggle on/off)
     (25100, "DOWN", True), (25220, "DOWN", False),
     (25700, "DOWN", True), (25820, "DOWN", False),
     (26300, "DOWN", True), (26420, "DOWN", False),
-    (26800, "DOWN", True), (26920, "DOWN", False),
-    (27400, "A", True), (27520, "A", False),
-    # Screen Test: cycle to Gamut (8th) then one step back
-    (28000, "RIGHT", True), (28120, "RIGHT", False),
-    (28600, "RIGHT", True), (28720, "RIGHT", False),
-    (29200, "RIGHT", True), (29320, "RIGHT", False),
+    (26600, "RIGHT", True), (26720, "RIGHT", False),
+    (26900, "LEFT", True), (27020, "LEFT", False),
+    # Continue to Reboot -> Factory Reset and arm the inline confirmation
+    (27200, "DOWN", True), (27320, "DOWN", False),
+    (27700, "DOWN", True), (27820, "DOWN", False),
+    (28700, "A", True), (28820, "A", False),
+    # Leave the inline confirmation without erasing settings
+    (29300, "RIGHT", True), (29420, "RIGHT", False),
     (29800, "RIGHT", True), (29920, "RIGHT", False),
-    (30400, "RIGHT", True), (30520, "RIGHT", False),
-    (31000, "RIGHT", True), (31120, "RIGHT", False),
-    (31600, "RIGHT", True), (31720, "RIGHT", False),
-    (32200, "RIGHT", True), (32320, "RIGHT", False),
-    (33000, "LEFT", True), (33120, "LEFT", False),
-    # Back: Screen Test -> Settings -> Home
-    (34000, "B", True), (34120, "B", False),
-    (35000, "B", True), (35120, "B", False),
+    (30300, "RIGHT", True), (30420, "RIGHT", False),
+    (30800, "RIGHT", True), (30920, "RIGHT", False),
+    (31300, "RIGHT", True), (31420, "RIGHT", False),
+    (31800, "RIGHT", True), (31920, "RIGHT", False),
+    (32300, "RIGHT", True), (32420, "RIGHT", False),
+    (32800, "RIGHT", True), (32920, "RIGHT", False),
+    (33500, "LEFT", True), (33620, "LEFT", False),
+    # Back: Factory Reset dialog -> Settings -> Home
+    (34500, "B", True), (34620, "B", False),
+    (35500, "B", True), (35620, "B", False),
     # Home focus is Settings (3 tiles: Files/Music/Settings) -> left twice to Files
-    (36100, "LEFT", True), (36220, "LEFT", False),
-    (36700, "LEFT", True), (36820, "LEFT", False),
-    (37400, "A", True), (37520, "A", False),
+    (36600, "LEFT", True), (36720, "LEFT", False),
+    (37200, "LEFT", True), (37320, "LEFT", False),
+    (37900, "A", True), (38020, "A", False),
 ]
 
 
@@ -185,6 +190,10 @@ def main():
         errors = []
         if early_exit is not None:
             errors.append(f"模拟器提前退出，exit={early_exit}")
+        if "SD logging enabled" not in log:
+            errors.append("SD logging setting did not enable")
+        if "SD logging disabled" not in log:
+            errors.append("SD logging setting did not disable")
 
         def count(s):
             return log.count(s)

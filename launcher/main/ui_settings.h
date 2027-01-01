@@ -15,5 +15,6 @@ void ui_settings_on_nav_key(uint32_t lv_key);
 void ui_settings_on_nav_hold_tick(bool up, bool down, bool left, bool right);
 bool ui_settings_uses_direct_nav(void);
 bool ui_settings_music_metadata_enabled(void);
+bool ui_settings_sd_log_enabled(void);
 
 #endif
