@@ -3,6 +3,7 @@
 #include "hal_storage.h"
 #include "input_repeat.h"
 #include "input_bridge.h"
+#include "natural_sort.h"
 #include "preview.h"
 #include "preview_audio.h"
 #include "platform_log.h"
@@ -417,7 +418,7 @@ int fm_entry_compare(const void *a, const void *b) {
   bool db = (eb->flags & FM_ENTRY_FLAG_DIR) != 0;
   if (da != db)
     return db - da;
-  return strcasecmp(ea->name, eb->name);
+  return natural_name_compare(ea->name, eb->name);
 }
 
 bool fm_has_open_dialog(void) { return fm_open_mbox != NULL; }

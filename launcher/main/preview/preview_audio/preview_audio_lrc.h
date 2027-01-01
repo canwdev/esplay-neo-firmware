@@ -20,6 +20,9 @@ void preview_audio_lrc_init(void);
 /** Parse LRC lyrics text; pass NULL or "" to clear. */
 void preview_audio_lrc_parse(const char *lyrics);
 
+/** Parse WebVTT cue timestamps and text into the same playback lyric groups. */
+void preview_audio_lrc_parse_vtt(const char *vtt);
+
 /** True when at least one lyric line/group was parsed. */
 bool preview_audio_lrc_has_data(void);
 

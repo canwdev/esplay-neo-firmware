@@ -57,6 +57,8 @@ add_executable(launcher_sim
   ../main/input_bridge.c
   ../main/input_repeat.c
   ../main/file_manager.c
+  ../main/natural_sort.c
+  ../main/text/text_encoding.c
   ../main/preview/preview_registry.c
   ../main/preview/preview_text.c
   ../main/preview/preview_audio/preview_audio.c

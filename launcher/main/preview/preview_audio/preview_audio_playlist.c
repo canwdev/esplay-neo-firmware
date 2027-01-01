@@ -1,6 +1,7 @@
 #include "preview_audio_playlist.h"
 
 #include "file_manager.h"
+#include "natural_sort.h"
 #include "platform_log.h"
 #include "platform_mem.h"
 
@@ -40,7 +41,8 @@ static uint32_t playlist_random_u32(void) {
 }
 
 static int playlist_compare(const void *a, const void *b) {
-  return strcasecmp(*(const char *const *)a, *(const char *const *)b);
+  return natural_name_compare(*(const char *const *)a,
+                              *(const char *const *)b);
 }
 
 static bool playlist_copy_dirname(const char *path, char *out, size_t out_sz) {

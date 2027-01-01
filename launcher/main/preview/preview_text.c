@@ -21,11 +21,11 @@
 #include <strings.h>
 #include <sys/stat.h>
 
-#include "../text/gb2312_uni.inc"
+#include "../text/text_encoding.h"
 
 static const char *TAG = "preview_text";
 
-#define TEXT_DETECT_SAMPLE     4096
+#define TEXT_DETECT_SAMPLE     TEXT_ENCODING_DETECT_SAMPLE
 #define TEXT_DECODE_WINDOW     8192
 #define TEXT_LINE_SPACE        4
 #define TEXT_LETTER_SPACE      1
@@ -41,11 +41,6 @@ static const char *TAG = "preview_text";
 #define TEXT_PAGE_HOLD_FASTER_MS  2400
 #define TEXT_PAGE_HOLD_MAX_MS     4000
 #define TEXT_PAGE_HOLD_TURBO_MS   7000
-
-typedef enum {
-  TEXT_ENC_UTF8 = 0,
-  TEXT_ENC_GB2312,
-} text_encoding_t;
 
 typedef struct {
   char path[FM_PATH_MAX];
@@ -157,154 +152,6 @@ static bool text_get_file_size(const char *path, size_t *out_size) {
 
 /* ------------------------------------------------------------------ codec */
 
-static const char *text_encoding_name(text_encoding_t enc) {
-  return enc == TEXT_ENC_GB2312 ? "GB2312" : "UTF-8";
-}
-
-static bool utf8_decode_one(const uint8_t *s, size_t len, size_t *adv,
-                            uint32_t *cp) {
-  if (len == 0)
-    return false;
-
-  uint8_t b0 = s[0];
-  if (b0 < 0x80) {
-    *adv = 1;
-    *cp = b0;
-    return true;
-  }
-
-  size_t need = 0;
-  uint32_t val = 0;
-  if (b0 >= 0xC2 && b0 <= 0xDF) {
-    need = 2;
-    val = b0 & 0x1F;
-  } else if (b0 >= 0xE0 && b0 <= 0xEF) {
-    need = 3;
-    val = b0 & 0x0F;
-  } else if (b0 >= 0xF0 && b0 <= 0xF4) {
-    need = 4;
-    val = b0 & 0x07;
-  } else {
-    return false;
-  }
-
-  if (len < need)
-    return false;
-
-  for (size_t i = 1; i < need; i++) {
-    if ((s[i] & 0xC0) != 0x80)
-      return false;
-    val = (val << 6) | (uint32_t)(s[i] & 0x3F);
-  }
-
-  if ((need == 3 && val < 0x800) || (need == 4 && val < 0x10000) ||
-      val > 0x10FFFF || (val >= 0xD800 && val <= 0xDFFF))
-    return false;
-
-  *adv = need;
-  *cp = val;
-  return true;
-}
-
-static size_t utf8_expected_len(uint8_t b0) {
-  if (b0 < 0x80)
-    return 1;
-  if (b0 >= 0xC2 && b0 <= 0xDF)
-    return 2;
-  if (b0 >= 0xE0 && b0 <= 0xEF)
-    return 3;
-  if (b0 >= 0xF0 && b0 <= 0xF4)
-    return 4;
-  return 0;
-}
-
-static size_t utf8_encode(uint32_t cp, char *out) {
-  if (cp <= 0x7F) {
-    out[0] = (char)cp;
-    return 1;
-  }
-  if (cp <= 0x7FF) {
-    out[0] = (char)(0xC0 | (cp >> 6));
-    out[1] = (char)(0x80 | (cp & 0x3F));
-    return 2;
-  }
-  if (cp <= 0xFFFF) {
-    out[0] = (char)(0xE0 | (cp >> 12));
-    out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
-    out[2] = (char)(0x80 | (cp & 0x3F));
-    return 3;
-  }
-  out[0] = (char)(0xF0 | (cp >> 18));
-  out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
-  out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
-  out[3] = (char)(0x80 | (cp & 0x3F));
-  return 4;
-}
-
-static bool gb2312_pair(const uint8_t *s, size_t len, uint32_t *cp) {
-  if (len < 2 || s[0] < 0xA1 || s[0] > 0xF7 || s[1] < 0xA1 || s[1] > 0xFE)
-    return false;
-
-  uint16_t u = gb2312_uni[(s[0] - 0xA1) * 94 + (s[1] - 0xA1)];
-  *cp = (u == 0xFFFF) ? 0xFFFD : u;
-  return true;
-}
-
-static text_encoding_t text_detect_encoding_sample(const uint8_t *s, size_t len,
-                                                   size_t *bom_skip) {
-  *bom_skip = 0;
-  if (len >= 3 && s[0] == 0xEF && s[1] == 0xBB && s[2] == 0xBF) {
-    *bom_skip = 3;
-    return TEXT_ENC_UTF8;
-  }
-
-  size_t ascii = 0;
-  size_t utf8_chars = 0;
-  size_t gb_pairs = 0;
-  size_t bad_utf8 = 0;
-
-  for (size_t i = 0; i < len;) {
-    if (s[i] < 0x80) {
-      ascii++;
-      i++;
-      continue;
-    }
-
-    size_t adv = 0;
-    uint32_t cp = 0;
-    size_t need = utf8_expected_len(s[i]);
-    if (need > 0 && len - i < need)
-      break; /* A fixed-size sample may end in the middle of a UTF-8 char. */
-    if (utf8_decode_one(&s[i], len - i, &adv, &cp)) {
-      utf8_chars++;
-      i += adv;
-    } else {
-      bad_utf8++;
-      i++;
-    }
-  }
-
-  for (size_t i = 0; i + 1 < len;) {
-    uint32_t cp = 0;
-    if (s[i] < 0x80) {
-      i++;
-    } else if (gb2312_pair(&s[i], len - i, &cp)) {
-      gb_pairs++;
-      i += 2;
-    } else {
-      i++;
-    }
-  }
-
-  if (ascii == len)
-    return TEXT_ENC_UTF8;
-  if (utf8_chars > 0 && bad_utf8 == 0)
-    return TEXT_ENC_UTF8;
-  if (gb_pairs > 0 && gb_pairs > utf8_chars)
-    return TEXT_ENC_GB2312;
-  return TEXT_ENC_UTF8;
-}
-
 typedef struct {
   const char *text;
   size_t len;
@@ -313,8 +160,9 @@ typedef struct {
 
 static bool text_decode_raw(text_doc_t *doc, const uint8_t *raw,
                             size_t raw_len, bool eof, text_chunk_t *out) {
-  size_t cap = (doc->encoding == TEXT_ENC_GB2312) ? (raw_len * 3 + 1)
-                                                 : (raw_len + 1);
+  size_t cap = (doc->encoding == TEXT_ENCODING_GB2312)
+                   ? (raw_len * 3 + 1)
+                   : (raw_len + 1);
   if (cap + 1 > doc->text_cap) {
     char *nb = (char *)prealloc(doc->text_buf, doc->text_cap, cap + 1);
     if (!nb)
@@ -322,88 +170,12 @@ static bool text_decode_raw(text_doc_t *doc, const uint8_t *raw,
     doc->text_buf = nb;
     doc->text_cap = cap + 1;
   }
-  char *text = doc->text_buf;
-  size_t o = 0;
-
-  for (size_t i = 0; i < raw_len;) {
-    uint32_t cp = 0;
-    size_t src_adv = 1;
-    char enc_buf[4];
-    size_t enc_len = 0;
-
-    if (doc->encoding == TEXT_ENC_UTF8) {
-      if (!utf8_decode_one(&raw[i], raw_len - i, &src_adv, &cp)) {
-        if (i + 4 >= raw_len)
-          break;
-        cp = '?';
-        src_adv = 1;
-      }
-    } else if (raw[i] < 0x80) {
-      cp = raw[i];
-      src_adv = 1;
-    } else if (gb2312_pair(&raw[i], raw_len - i, &cp)) {
-      src_adv = 2;
-    } else {
-      cp = '?';
-      src_adv = 1;
-    }
-
-    if (cp == '\r')
-      cp = '\n';
-
-    enc_len = utf8_encode(cp, enc_buf);
-    if (o + enc_len > cap)
-      break;
-
-    for (size_t j = 0; j < enc_len; j++)
-      text[o++] = enc_buf[j];
-    i += src_adv;
-  }
-
-  text[o] = '\0';
-  out->text = text;
-  out->len = o;
+  size_t decoded = text_encoding_decode_to_utf8(
+      doc->encoding, raw, raw_len, doc->text_buf, doc->text_cap);
+  out->text = doc->text_buf;
+  out->len = decoded;
   out->eof = eof;
   return true;
-}
-
-/* Map a UTF-8 output byte length back to raw byte offset in the window. */
-static size_t text_raw_offset_for_len(text_encoding_t enc,
-                                      const uint8_t *raw, size_t raw_len,
-                                      size_t target_len) {
-  if (target_len == 0)
-    return 0;
-  size_t o = 0;
-  size_t i = 0;
-  while (i < raw_len) {
-    uint32_t cp = 0;
-    size_t src_adv = 1;
-    if (enc == TEXT_ENC_UTF8) {
-      if (!utf8_decode_one(&raw[i], raw_len - i, &src_adv, &cp)) {
-        if (i + 4 >= raw_len)
-          break;
-        cp = '?';
-        src_adv = 1;
-      }
-    } else if (raw[i] < 0x80) {
-      cp = raw[i];
-      src_adv = 1;
-    } else if (gb2312_pair(&raw[i], raw_len - i, &cp)) {
-      src_adv = 2;
-    } else {
-      cp = '?';
-      src_adv = 1;
-    }
-    if (cp == '\r')
-      cp = '\n';
-    char tmp[4];
-    size_t enc_len = utf8_encode(cp, tmp);
-    o += enc_len;
-    i += src_adv;
-    if (o >= target_len)
-      return i;
-  }
-  return i;
 }
 
 /* ------------------------------------------------------------------ doc */
@@ -531,7 +303,8 @@ static bool text_next_page_offset(text_doc_t *doc, size_t start,
     }
   }
 
-  size_t raw_adv = text_raw_offset_for_len(doc->encoding, raw, raw_len, pos);
+  size_t raw_adv = text_encoding_raw_offset_for_utf8_len(
+      doc->encoding, raw, raw_len, pos);
   *out_next = start + raw_adv;
 
   if (*out_next <= start)
@@ -704,7 +477,7 @@ static bool preview_text_can_open(const char *path) {
   if (fm_is_playable_audio_filename(base)) return false;
   const char *dot = strrchr(path, '.');
   if (!dot) return false;
-  static const char *exts[] = { ".txt", ".text", ".md", ".json", ".xml", ".yaml", ".yml", ".ini", ".cfg", ".log", ".c", ".h", ".cpp", ".hpp", ".py", ".js", ".ts", ".sh", ".cmake", ".csv", ".html", ".htm", ".css", ".lrc", ".nfo" };
+  static const char *exts[] = { ".txt", ".text", ".md", ".json", ".xml", ".yaml", ".yml", ".ini", ".cfg", ".log", ".c", ".h", ".cpp", ".hpp", ".py", ".js", ".ts", ".sh", ".cmake", ".csv", ".html", ".htm", ".css", ".lrc", ".vtt", ".nfo" };
   for (size_t i = 0; i < sizeof(exts) / sizeof(exts[0]); i++) {
     if (strcasecmp(dot, exts[i]) == 0) return true;
   }
@@ -733,8 +506,8 @@ static bool preview_text_load(const char *path, text_doc_t *doc, lv_coord_t w, l
   doc->win_eof = (sample_len >= doc->file_size);
 
   doc->encoding =
-      text_detect_encoding_sample(doc->win_buf, sample_len, &doc->bom_skip);
-  size_t text_cap = (doc->encoding == TEXT_ENC_GB2312)
+      text_encoding_detect(doc->win_buf, sample_len, &doc->bom_skip);
+  size_t text_cap = (doc->encoding == TEXT_ENCODING_GB2312)
                         ? (TEXT_DECODE_WINDOW * 3 + 2)
                         : (TEXT_DECODE_WINDOW + 2);
   doc->text_buf = (char *)platform_malloc_prefer_psram(text_cap);

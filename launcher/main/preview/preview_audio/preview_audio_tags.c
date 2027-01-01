@@ -41,16 +41,14 @@ void audio_tag_cache_from_id3(audio_tag_cache_t *cache,
 }
 
 int audio_tag_format_tech(char *buf, size_t buf_sz,
-                           const audio_track_info_t *ti,
-                           bool has_lrc) {
+                           const audio_track_info_t *ti) {
   if (!buf || buf_sz == 0)
     return 0;
 
   buf[0] = '\0';
 
   if (!ti || ti->sample_rate_hz == 0) {
-    strlcpy(buf, "Track info not yet available (stopped / not playing)",
-            buf_sz);
+    strlcpy(buf, "Stopped", buf_sz);
     return (int)strlen(buf);
   }
 
@@ -90,13 +88,6 @@ int audio_tag_format_tech(char *buf, size_t buf_sz,
                (unsigned)ti->channels);
   } else {
     strlcpy(buf, "N/A", buf_sz);
-  }
-
-  /* Append " LRC" marker when embedded / unsynced lyrics are present */
-  if (has_lrc && buf[0] && !strstr(buf, "LRC")) {
-    size_t len = strlen(buf);
-    if (len + 4 < buf_sz)
-      memcpy(buf + len, " LRC", 5); /* includes NUL */
   }
 
   return (int)strlen(buf);

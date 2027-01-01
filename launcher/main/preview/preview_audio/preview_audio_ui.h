@@ -11,10 +11,17 @@
 extern "C" {
 #endif
 
-#define AUDIO_UI_LYRIC_ROWS 5
+#define AUDIO_UI_META_TOP 20
+#define AUDIO_UI_META_COVER_H 160
+#define AUDIO_UI_PROGRESS_TOP 192
+#define AUDIO_UI_META_NO_COVER_H (AUDIO_UI_PROGRESS_TOP - AUDIO_UI_META_TOP)
+#define AUDIO_UI_LYRIC_TOP 45
 #define AUDIO_UI_LYRIC_ROW_H 17
-#define AUDIO_UI_LYRIC_VIEW_H (AUDIO_UI_LYRIC_ROWS * AUDIO_UI_LYRIC_ROW_H)
-#define AUDIO_UI_LYRIC_POOL 4
+#define AUDIO_UI_LYRIC_VIEW_H_COVER (AUDIO_UI_META_COVER_H - AUDIO_UI_LYRIC_TOP)
+#define AUDIO_UI_LYRIC_VIEW_H_NO_COVER (AUDIO_UI_META_NO_COVER_H - AUDIO_UI_LYRIC_TOP)
+#define AUDIO_UI_LYRIC_ROWS_COVER (AUDIO_UI_LYRIC_VIEW_H_COVER / AUDIO_UI_LYRIC_ROW_H)
+#define AUDIO_UI_LYRIC_ROWS_NO_COVER (AUDIO_UI_LYRIC_VIEW_H_NO_COVER / AUDIO_UI_LYRIC_ROW_H)
+#define AUDIO_UI_LYRIC_POOL (AUDIO_UI_LYRIC_ROWS_NO_COVER + 1)
 #define AUDIO_UI_COVER_BOX_SIZE 160
 #define AUDIO_UI_COVER_MAX_DIM  160
 
@@ -24,7 +31,6 @@ typedef struct {
   ui_chrome_t chrome;
   lv_obj_t *tag_title_label;
   lv_obj_t *tag_artist_label;
-  lv_obj_t *tech_label;
   lv_obj_t *track_label;
   lv_obj_t *time_pos_label;
   lv_obj_t *time_dur_label;
@@ -53,6 +59,8 @@ typedef struct {
   int      last_track_index;
   int      last_track_count;
   char     last_tech_text[128];
+  uint32_t state_message_until_ms;
+  bool     state_message_active;
 
   /* multi-line lyric window state */
   int      lyric_group;
@@ -113,7 +121,7 @@ void audio_ui_clear_cover(audio_ui_t *ui);
 /** Update the scrolling multi-line lyric window for @a current_group. */
 void audio_ui_update_lyrics(audio_ui_t *ui, int current_group, bool force);
 
-/** Enable/disable the technical-info marquee scrolling animation. */
+/** Enable/disable title, artist and top-bar marquee scrolling. */
 void audio_ui_set_marquee_enabled(audio_ui_t *ui, bool enabled);
 
 /** Detach chrome and null-out all widget pointers. */

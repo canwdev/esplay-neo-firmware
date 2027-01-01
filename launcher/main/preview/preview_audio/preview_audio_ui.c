@@ -10,6 +10,7 @@
 #include "ui_chrome.h"
 #include "ui_font.h"
 #include "ui_theme.h"
+#include "platform_time.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -18,6 +19,7 @@
 /* ---- helpers ---- */
 
 #define AUDIO_UI_LYRIC_SCROLL_MS    160
+#define AUDIO_UI_STATE_MESSAGE_MS   2000
 #define AUDIO_UI_LYRIC_SENTINEL     (-10000)
 
 static void audio_lyric_anim_cb(void *var, int32_t value);
@@ -45,21 +47,35 @@ static lv_obj_t *audio_ui_chip_create(lv_obj_t *parent, lv_obj_t **label_out,
   return chip;
 }
 
+static int audio_ui_lyric_view_h(const audio_ui_t *ui) {
+  return ui && ui->cover_has ? AUDIO_UI_LYRIC_VIEW_H_COVER
+                             : AUDIO_UI_LYRIC_VIEW_H_NO_COVER;
+}
+
+static int audio_ui_lyric_max_rows(const audio_ui_t *ui) {
+  return ui && ui->cover_has ? AUDIO_UI_LYRIC_ROWS_COVER
+                             : AUDIO_UI_LYRIC_ROWS_NO_COVER;
+}
+
 static void audio_ui_apply_cover_layout(audio_ui_t *ui, bool show_cover) {
   if (!ui || !ui->meta_col || !ui->cover_box)
     return;
   if (!lv_obj_is_valid(ui->meta_col) || !lv_obj_is_valid(ui->cover_box))
     return;
+  int meta_h = show_cover ? AUDIO_UI_META_COVER_H : AUDIO_UI_META_NO_COVER_H;
   if (show_cover) {
     lv_obj_remove_flag(ui->cover_box, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_set_pos(ui->meta_col, 168, 20);
-    lv_obj_set_size(ui->meta_col, 148, 160);
+    lv_obj_set_pos(ui->meta_col, 168, AUDIO_UI_META_TOP);
+    lv_obj_set_size(ui->meta_col, 148, meta_h);
   } else {
     lv_obj_add_flag(ui->cover_box, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_set_pos(ui->meta_col, 8, 20);
-    lv_obj_set_size(ui->meta_col, 304, 160);
+    lv_obj_set_pos(ui->meta_col, 8, AUDIO_UI_META_TOP);
+    lv_obj_set_size(ui->meta_col, 304, meta_h);
   }
-  /* Width changes affect lyric wrapping; force a lyric layout refresh. */
+  if (ui->lyric_viewport && lv_obj_is_valid(ui->lyric_viewport))
+    lv_obj_set_size(ui->lyric_viewport, LV_PCT(100),
+                    audio_ui_lyric_view_h(ui));
+  /* Width and height changes affect lyric layout; force a refresh. */
   ui->lyric_count = -1;
 }
 
@@ -99,11 +115,14 @@ bool audio_ui_build(audio_ui_t *ui, lv_obj_t *screen,
   ui_theme_apply_screen(screen);
 
   ui->chrome = ui_chrome_create(screen, "Music Player");
+  if (ui->chrome.title_label && lv_obj_is_valid(ui->chrome.title_label))
+    lv_label_set_long_mode(ui->chrome.title_label,
+                           LV_LABEL_LONG_MODE_SCROLL_CIRCULAR);
 
   /* ---- large cover frame (left) ---- */
   ui->cover_box = lv_obj_create(screen);
   lv_obj_remove_style_all(ui->cover_box);
-  lv_obj_set_pos(ui->cover_box, 4, 20);
+  lv_obj_set_pos(ui->cover_box, 4, AUDIO_UI_META_TOP);
   lv_obj_set_size(ui->cover_box, AUDIO_UI_COVER_BOX_SIZE,
                   AUDIO_UI_COVER_BOX_SIZE);
   lv_obj_set_style_bg_color(ui->cover_box, ui_theme_color_panel(), 0);
@@ -133,8 +152,8 @@ bool audio_ui_build(audio_ui_t *ui, lv_obj_t *screen,
   ui->meta_col = lv_obj_create(screen);
   lv_obj_t *meta_col = ui->meta_col;
   lv_obj_remove_style_all(meta_col);
-  lv_obj_set_pos(meta_col, 8, 20);
-  lv_obj_set_size(meta_col, 304, 160);
+  lv_obj_set_pos(meta_col, 8, AUDIO_UI_META_TOP);
+  lv_obj_set_size(meta_col, 304, AUDIO_UI_META_NO_COVER_H);
   lv_obj_set_style_pad_all(meta_col, 0, 0);
   lv_obj_remove_flag(meta_col, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_remove_flag(meta_col, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
@@ -142,36 +161,24 @@ bool audio_ui_build(audio_ui_t *ui, lv_obj_t *screen,
   ui->tag_title_label = lv_label_create(meta_col);
   lv_obj_set_pos(ui->tag_title_label, 0, 0);
   lv_obj_set_size(ui->tag_title_label, LV_PCT(100), 20);
-  lv_label_set_long_mode(ui->tag_title_label, LV_LABEL_LONG_MODE_DOTS);
+  lv_label_set_long_mode(ui->tag_title_label,
+                         LV_LABEL_LONG_MODE_SCROLL_CIRCULAR);
   lv_label_set_text(ui->tag_title_label, title);
   ui_theme_style_label_primary(ui->tag_title_label);
 
   ui->tag_artist_label = lv_label_create(meta_col);
   lv_obj_set_pos(ui->tag_artist_label, 0, 22);
   lv_obj_set_size(ui->tag_artist_label, LV_PCT(100), 18);
-  lv_label_set_long_mode(ui->tag_artist_label, LV_LABEL_LONG_MODE_DOTS);
+  lv_label_set_long_mode(ui->tag_artist_label,
+                         LV_LABEL_LONG_MODE_SCROLL_CIRCULAR);
   lv_label_set_text(ui->tag_artist_label, artist);
   ui_theme_style_label_secondary(ui->tag_artist_label);
 
-  ui->tech_label = lv_label_create(meta_col);
-  lv_obj_set_pos(ui->tech_label, 0, 42);
-  lv_obj_set_size(ui->tech_label, LV_PCT(100), 16);
-  lv_label_set_long_mode(ui->tech_label, LV_LABEL_LONG_MODE_SCROLL_CIRCULAR);
-  lv_label_set_text(ui->tech_label, "");
-  ui_theme_style_label_secondary(ui->tech_label);
-
-  lv_obj_t *divider = lv_obj_create(meta_col);
-  lv_obj_remove_style_all(divider);
-  lv_obj_set_pos(divider, 0, 68);
-  lv_obj_set_size(divider, LV_PCT(100), 1);
-  lv_obj_set_style_bg_color(divider, ui_theme_color_text_dim(), 0);
-  lv_obj_set_style_bg_opa(divider, LV_OPA_20, 0);
-  lv_obj_remove_flag(divider, LV_OBJ_FLAG_SCROLLABLE);
-
   ui->lyric_viewport = lv_obj_create(meta_col);
   lv_obj_remove_style_all(ui->lyric_viewport);
-  lv_obj_set_pos(ui->lyric_viewport, 0, 75);
-  lv_obj_set_size(ui->lyric_viewport, LV_PCT(100), AUDIO_UI_LYRIC_VIEW_H);
+  lv_obj_set_pos(ui->lyric_viewport, 0, AUDIO_UI_LYRIC_TOP);
+  lv_obj_set_size(ui->lyric_viewport, LV_PCT(100),
+                  AUDIO_UI_LYRIC_VIEW_H_NO_COVER);
   lv_obj_set_style_pad_all(ui->lyric_viewport, 0, 0);
   lv_obj_set_style_border_width(ui->lyric_viewport, 0, 0);
   lv_obj_set_style_bg_opa(ui->lyric_viewport, LV_OPA_TRANSP, 0);
@@ -196,7 +203,7 @@ bool audio_ui_build(audio_ui_t *ui, lv_obj_t *screen,
   /* ---- progress line: pos / thin bar / dur ---- */
   lv_obj_t *progress_row = lv_obj_create(screen);
   lv_obj_remove_style_all(progress_row);
-  lv_obj_set_pos(progress_row, 8, 192);
+  lv_obj_set_pos(progress_row, 8, AUDIO_UI_PROGRESS_TOP);
   lv_obj_set_size(progress_row, 304, 18);
   lv_obj_set_flex_flow(progress_row, LV_FLEX_FLOW_ROW);
   lv_obj_set_flex_align(progress_row, LV_FLEX_ALIGN_START,
@@ -292,6 +299,8 @@ bool audio_ui_build(audio_ui_t *ui, lv_obj_t *screen,
   ui->last_track_index    = -1;
   ui->last_track_count    = -1;
   ui->last_tech_text[0]   = '\0';
+  ui->state_message_until_ms = 0;
+  ui->state_message_active = false;
   ui->lyric_group         = AUDIO_UI_LYRIC_SENTINEL;
   ui->lyric_count         = -1;
   ui->lyric_anim_mask     = 0;
@@ -313,6 +322,10 @@ void audio_ui_reset_track(audio_ui_t *ui) {
   ui->last_track_index = -1;
   ui->last_track_count = -1;
   ui->last_tech_text[0] = '\0';
+  ui->state_message_active = false;
+  ui->state_message_until_ms = 0;
+  if (ui->chrome.title_label && lv_obj_is_valid(ui->chrome.title_label))
+    ui_chrome_set_title(&ui->chrome, "Music Player");
 
   lv_anim_delete(ui, audio_lyric_anim_cb);
   ui->lyric_anim_running = false;
@@ -417,34 +430,34 @@ static int audio_lyric_measure_h(audio_ui_t *ui, const char *text) {
   int lines = (sz.y + line_h - 1) / line_h;
   if (lines < 1)
     lines = 1;
-  if (lines > 5)
-    lines = 5;
+  int max_rows = audio_ui_lyric_max_rows(ui);
+  if (lines > max_rows)
+    lines = max_rows;
   return lines * AUDIO_UI_LYRIC_ROW_H;
 }
 
-/* Build the target row placements for the current lyric group.
- * Sync mode: 1 line above + current (1-2 lines) + 1 line below.
- * Unsynced / before-first mode: up to 4 plain lines, no highlight. */
+/* Fit the lyric window to the available text column: three rows with cover,
+ * five without. Wrapped current lines consume multiple row slots. */
 static int audio_lyric_layout(audio_ui_t *ui, int current_group, int count,
                               audio_lyric_place_t *out) {
-  int n = 0;
   if (count <= 0)
     return 0;
+  int max_rows = audio_ui_lyric_max_rows(ui);
+  int view_h = audio_ui_lyric_view_h(ui);
 
   if (current_group < 0) {
-    int shown = count < AUDIO_UI_LYRIC_POOL ? count : AUDIO_UI_LYRIC_POOL;
+    int shown = count < max_rows ? count : max_rows;
     int total = shown * AUDIO_UI_LYRIC_ROW_H;
-    int pad = (AUDIO_UI_LYRIC_VIEW_H - total) / 2;
+    int pad = (view_h - total) / 2;
     if (pad < 0)
       pad = 0;
     for (int i = 0; i < shown; i++) {
-      out[n].group = i;
-      out[n].y = pad + i * AUDIO_UI_LYRIC_ROW_H;
-      out[n].h = AUDIO_UI_LYRIC_ROW_H;
-      out[n].active = false;
-      n++;
+      out[i].group = i;
+      out[i].y = pad + i * AUDIO_UI_LYRIC_ROW_H;
+      out[i].h = AUDIO_UI_LYRIC_ROW_H;
+      out[i].active = false;
     }
-    return n;
+    return shown;
   }
 
   int cur = current_group;
@@ -452,46 +465,50 @@ static int audio_lyric_layout(audio_ui_t *ui, int current_group, int count,
     cur = count - 1;
   if (cur < 0)
     cur = 0;
-  const char *cur_text = preview_audio_lrc_group_text(cur);
-  int cur_h = audio_lyric_measure_h(ui, cur_text);
+  int cur_h = audio_lyric_measure_h(ui, preview_audio_lrc_group_text(cur));
+  int cur_rows = (cur_h + AUDIO_UI_LYRIC_ROW_H - 1) / AUDIO_UI_LYRIC_ROW_H;
+  if (cur_rows > max_rows)
+    cur_rows = max_rows;
 
-  /* Four or five rows: show the current lyric alone and use the full
-   * viewport; previous/next lines are omitted in this mode. */
-  if (cur_h > 3 * AUDIO_UI_LYRIC_ROW_H) {
-    int pad = (AUDIO_UI_LYRIC_VIEW_H - cur_h) / 2;
-    if (pad < 0)
-      pad = 0;
-    out[n].group = cur;
-    out[n].y = pad;
-    out[n].h = cur_h;
-    out[n].active = true;
-    n++;
-    return n;
+  int neighbor_rows = max_rows - cur_rows;
+  int prev_count = neighbor_rows / 2;
+  int next_count = neighbor_rows - prev_count;
+  if (prev_count > cur)
+    prev_count = cur;
+  if (next_count > count - cur - 1)
+    next_count = count - cur - 1;
+  int remaining = neighbor_rows - prev_count - next_count;
+  while (remaining > 0) {
+    if (cur + next_count + 1 < count)
+      next_count++;
+    else if (cur - prev_count - 1 >= 0)
+      prev_count++;
+    else
+      break;
+    remaining--;
   }
 
-  int total = AUDIO_UI_LYRIC_ROW_H + cur_h + AUDIO_UI_LYRIC_ROW_H;
-  int pad = (AUDIO_UI_LYRIC_VIEW_H - total) / 2;
+  int total_h = (prev_count + next_count) * AUDIO_UI_LYRIC_ROW_H + cur_h;
+  int pad = (view_h - total_h) / 2;
   if (pad < 0)
     pad = 0;
-  int prev_y = pad;
-  int cur_y = prev_y + AUDIO_UI_LYRIC_ROW_H;
-  int next_y = cur_y + cur_h;
-
-  if (cur - 1 >= 0) {
-    out[n].group = cur - 1;
-    out[n].y = prev_y;
+  int n = 0;
+  for (int i = 0; i < prev_count; i++) {
+    out[n].group = cur - prev_count + i;
+    out[n].y = pad + i * AUDIO_UI_LYRIC_ROW_H;
     out[n].h = AUDIO_UI_LYRIC_ROW_H;
     out[n].active = false;
     n++;
   }
   out[n].group = cur;
-  out[n].y = cur_y;
+  out[n].y = pad + prev_count * AUDIO_UI_LYRIC_ROW_H;
   out[n].h = cur_h;
   out[n].active = true;
   n++;
-  if (cur + 1 < count) {
-    out[n].group = cur + 1;
-    out[n].y = next_y;
+  for (int i = 0; i < next_count; i++) {
+    out[n].group = cur + i + 1;
+    out[n].y = pad + prev_count * AUDIO_UI_LYRIC_ROW_H + cur_h +
+               i * AUDIO_UI_LYRIC_ROW_H;
     out[n].h = AUDIO_UI_LYRIC_ROW_H;
     out[n].active = false;
     n++;
@@ -550,7 +567,7 @@ static void audio_lyric_anim_completed_cb(lv_anim_t *a) {
       continue;
     int32_t y = ui->lyric_anim_y1[i];
     int32_t h = ui->lyric_anim_h1[i];
-    if (y + h <= 0 || y >= AUDIO_UI_LYRIC_VIEW_H)
+    if (y + h <= 0 || y >= audio_ui_lyric_view_h(ui))
       lv_obj_add_flag(row, LV_OBJ_FLAG_HIDDEN);
   }
   ui->lyric_anim_mask = 0;
@@ -674,7 +691,7 @@ static void audio_lyric_apply_animate(audio_ui_t *ui, int old_group,
       start_h[u] = old_places[oi].h;
     } else {
       start_h[u] = new_places[ni].h;
-      start_y[u] = (delta > 0) ? AUDIO_UI_LYRIC_VIEW_H : -start_h[u];
+      start_y[u] = (delta > 0) ? audio_ui_lyric_view_h(ui) : -start_h[u];
     }
     if (ni >= 0) {
       target_y[u] = new_places[ni].y;
@@ -682,7 +699,7 @@ static void audio_lyric_apply_animate(audio_ui_t *ui, int old_group,
       active[u] = new_places[ni].active;
     } else if (oi >= 0) {
       target_h[u] = old_places[oi].h;
-      target_y[u] = (delta > 0) ? -target_h[u] : AUDIO_UI_LYRIC_VIEW_H;
+      target_y[u] = (delta > 0) ? -target_h[u] : audio_ui_lyric_view_h(ui);
       active[u] = false;
     } else {
       /* Unreachable: every union group exists in old or new placements. */
@@ -856,9 +873,12 @@ void audio_ui_update(audio_ui_t *ui, bool force, const audio_ui_snap_t *snap) {
     }
   }
 
-  /* status: bottom icon only; top chrome bar shows the state text */
-  if (!ui->last_status_valid || snap->paused != ui->last_paused ||
-      snap->playing != ui->last_playing) {
+  /* Show transient playback status in the top bar, then restore tech info. */
+  bool status_changed = !ui->last_status_valid ||
+                        snap->paused != ui->last_paused ||
+                        snap->playing != ui->last_playing;
+  if (status_changed) {
+    bool had_previous_status = ui->last_status_valid;
     const char *icon;
     const char *state;
     if (snap->paused) {
@@ -872,20 +892,36 @@ void audio_ui_update(audio_ui_t *ui, bool force, const audio_ui_snap_t *snap) {
       state = "Stopped";
     }
     lv_label_set_text(ui->status_label, icon);
-    ui_chrome_set_title(&ui->chrome, state);
-    ui->last_paused  = snap->paused;
+    ui->last_paused = snap->paused;
     ui->last_playing = snap->playing;
     ui->last_status_valid = true;
+
+    /* The initial stopped snapshot is initialization, not a state change.
+     * Starting or pausing immediately after open still gets the 2s message. */
+    if (had_previous_status || snap->playing || snap->paused) {
+      ui->state_message_active = true;
+      ui->state_message_until_ms =
+          platform_millis() + AUDIO_UI_STATE_MESSAGE_MS;
+      ui_chrome_set_title(&ui->chrome, state);
+    }
   }
 
-  /* tech label (codec, sample rate, bitrate…) — dedup by string */
-  if (snap->tech_text && snap->tech_text[0] &&
-      ui->tech_label && lv_obj_is_valid(ui->tech_label)) {
-    if (strcmp(snap->tech_text, ui->last_tech_text) != 0) {
-      strlcpy(ui->last_tech_text, snap->tech_text,
-              sizeof(ui->last_tech_text));
-      lv_label_set_text(ui->tech_label, snap->tech_text);
-    }
+  /* Cache the latest technical text even while a temporary state message is
+   * visible, so the top bar restores the newest value when the timer expires. */
+  if (snap->tech_text &&
+      strcmp(snap->tech_text, ui->last_tech_text) != 0) {
+    strlcpy(ui->last_tech_text, snap->tech_text,
+            sizeof(ui->last_tech_text));
+  }
+
+  if (ui->state_message_active &&
+      (int32_t)(platform_millis() - ui->state_message_until_ms) >= 0)
+    ui->state_message_active = false;
+  if (!ui->state_message_active) {
+    const char *top_text = ui->last_tech_text[0]
+                               ? ui->last_tech_text
+                               : "Music Player";
+    ui_chrome_set_title(&ui->chrome, top_text);
   }
 
 }
@@ -894,11 +930,14 @@ void audio_ui_set_marquee_enabled(audio_ui_t *ui, bool enabled) {
   if (!ui || ui->marquee_enabled == enabled)
     return;
   ui->marquee_enabled = enabled;
-  if (!ui->tech_label || !lv_obj_is_valid(ui->tech_label))
-    return;
-  lv_label_set_long_mode(ui->tech_label,
-                         enabled ? LV_LABEL_LONG_MODE_SCROLL_CIRCULAR
-                                 : LV_LABEL_LONG_MODE_CLIP);
+  lv_label_long_mode_t mode = enabled ? LV_LABEL_LONG_MODE_SCROLL_CIRCULAR
+                                      : LV_LABEL_LONG_MODE_CLIP;
+  lv_obj_t *labels[] = {ui->tag_title_label, ui->tag_artist_label,
+                        ui->chrome.title_label};
+  for (size_t i = 0; i < sizeof(labels) / sizeof(labels[0]); i++) {
+    if (labels[i] && lv_obj_is_valid(labels[i]))
+      lv_label_set_long_mode(labels[i], mode);
+  }
 }
 
 /* ---- close ---- */
@@ -909,7 +948,6 @@ void audio_ui_close(audio_ui_t *ui) {
   ui_chrome_detach(&ui->chrome);
   ui->tag_title_label  = NULL;
   ui->tag_artist_label = NULL;
-  ui->tech_label       = NULL;
   ui->track_label      = NULL;
   ui->time_pos_label   = NULL;
   ui->time_dur_label   = NULL;

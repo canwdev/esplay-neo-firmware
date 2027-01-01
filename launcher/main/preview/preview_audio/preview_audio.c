@@ -4,6 +4,7 @@
 #include "preview_audio_tags.h"
 #include "preview_audio_ui.h"
 #include "preview_image_decode.h"
+#include "text/text_encoding.h"
 
 #include "ui_backlight.h"
 
@@ -27,10 +28,12 @@
 #include "esp_random.h"
 #endif
 
+#include <dirent.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 
 static const char *TAG = "preview_audio";
@@ -63,7 +66,6 @@ static input_repeat_state_t s_seek_repeat;
 
 static audio_track_info_t s_last_ti;
 static bool s_last_ti_valid;
-static bool s_last_lrc_flag;
 static char s_tech_buf[128];
 static image_document_t s_cover;
 static bool s_cover_ready;
@@ -79,6 +81,7 @@ typedef struct {
   uint32_t generation;
   audio_tag_cache_t tag_cache;
   char lyrics[LRC_RAW_MAX];
+  bool lyrics_vtt;
   image_document_t cover;
   bool has_cover;
 } audio_meta_result_t;
@@ -299,6 +302,208 @@ static void preview_audio_meta_clear_pending_locked(void) {
   s_meta_pending_valid = false;
 }
 
+static int preview_audio_lyric_suffix_rank(const char *suffix, size_t len) {
+  static const char *const preferred[] = {
+      "zh-cn", "zh-hans", "zh.hans", "zh", "chs", "sc", "chi",
+      "简体中文", "简中", "简体", "简体字", "zh-tw", "zh-hant",
+      "zh.hant", "cht", "tc", "繁体中文", "繁體中文", "繁中",
+      "繁体", "繁体字", "en", "eng", "english", "英文", "英语",
+      "ja", "jpn", "japanese", "日文", "日语", "ko", "kor",
+      "korean", "韩文", "韩语", "特效版", "特效", "中英", "双语",
+      "中英双语",
+  };
+  for (size_t i = 0; i < sizeof(preferred) / sizeof(preferred[0]); i++) {
+    if (strlen(preferred[i]) == len && strncasecmp(suffix, preferred[i], len) == 0)
+      return (int)i;
+  }
+  return (int)(sizeof(preferred) / sizeof(preferred[0]));
+}
+
+static bool preview_audio_sidecar_is_regular(const char *dir,
+                                              const char *name) {
+  char full[AUDIO_PATH_MAX];
+  strlcpy(full, dir, sizeof(full));
+  if (full[0] && full[strlen(full) - 1] != '/' &&
+      strlcat(full, "/", sizeof(full)) >= sizeof(full))
+    return false;
+  if (strlcat(full, name, sizeof(full)) >= sizeof(full))
+    return false;
+#ifdef TARGET_SIM
+  bool is_dir = false;
+  bool is_reg = false;
+  unsigned long size = 0;
+  unsigned long winerr = 0;
+  return sim_path_get_info_utf8(full, &is_dir, &is_reg, &size, &winerr) && is_reg;
+#else
+  struct stat st;
+  return stat(full, &st) == 0 && S_ISREG(st.st_mode);
+#endif
+}
+
+/** Find one same-directory lyric sidecar: exact basename first, then suffixes. */
+static bool preview_audio_find_lyric_sidecar(const char *audio_path,
+                                              char *out_path,
+                                              size_t out_path_size,
+                                              bool *out_vtt) {
+  if (!audio_path || !out_path || out_path_size == 0)
+    return false;
+  const char *slash = strrchr(audio_path, '/');
+  const char *base = slash ? slash + 1 : audio_path;
+  const char *dot = strrchr(base, '.');
+  size_t stem_len = dot ? (size_t)(dot - base) : strlen(base);
+  if (stem_len == 0 || stem_len >= AUDIO_PATH_MAX)
+    return false;
+
+  char stem[AUDIO_PATH_MAX];
+  memcpy(stem, base, stem_len);
+  stem[stem_len] = '\0';
+
+  char dir[AUDIO_PATH_MAX];
+  if (!slash) {
+    strlcpy(dir, ".", sizeof(dir));
+  } else {
+    size_t dir_len = (size_t)(slash - audio_path);
+    if (dir_len == 0)
+      dir_len = 1;
+    if (dir_len >= sizeof(dir))
+      return false;
+    memcpy(dir, audio_path, dir_len);
+    dir[dir_len] = '\0';
+  }
+
+  DIR *directory = opendir(dir);
+  if (!directory)
+    return false;
+
+  char chosen[AUDIO_PATH_MAX] = "";
+  int chosen_ext_rank = 99;
+  int chosen_suffix_rank = 0x7fffffff;
+  bool chosen_exact = false;
+  struct dirent *entry;
+  while ((entry = readdir(directory)) != NULL) {
+    const char *name = entry->d_name;
+    if (!name || entry->d_type == DT_DIR)
+      continue;
+
+    size_t name_len = strlen(name);
+    int ext_rank = -1;
+    size_t ext_len = 0;
+    if (name_len >= 4 && strcasecmp(name + name_len - 4, ".lrc") == 0) {
+      ext_rank = 0;
+      ext_len = 4;
+    } else if (name_len >= 4 && strcasecmp(name + name_len - 4, ".vtt") == 0) {
+      ext_rank = 1;
+      ext_len = 4;
+    }
+    if (ext_rank < 0 || !preview_audio_sidecar_is_regular(dir, name))
+      continue;
+
+    bool exact = name_len == stem_len + ext_len &&
+                 strncasecmp(name, stem, stem_len) == 0;
+    int suffix_rank = 0x7fffffff;
+    if (!exact) {
+      if (name_len <= stem_len + 1 + ext_len || name[stem_len] != '.' ||
+          strncasecmp(name, stem, stem_len) != 0)
+        continue;
+      const char *suffix = name + stem_len + 1;
+      size_t suffix_len = name_len - stem_len - 1 - ext_len;
+      suffix_rank = preview_audio_lyric_suffix_rank(suffix, suffix_len);
+    }
+
+    bool better = false;
+    if (exact != chosen_exact)
+      better = exact;
+    else if (exact && ext_rank != chosen_ext_rank)
+      better = ext_rank < chosen_ext_rank;
+    else if (!exact && suffix_rank != chosen_suffix_rank)
+      better = suffix_rank < chosen_suffix_rank;
+    else if (ext_rank != chosen_ext_rank)
+      better = ext_rank < chosen_ext_rank;
+    else if (chosen[0] == '\0' || strcasecmp(name, chosen) < 0)
+      better = true;
+    if (better && strlen(name) < sizeof(chosen)) {
+      strlcpy(chosen, name, sizeof(chosen));
+      chosen_ext_rank = ext_rank;
+      chosen_suffix_rank = suffix_rank;
+      chosen_exact = exact;
+    }
+  }
+  closedir(directory);
+  if (!chosen[0])
+    return false;
+
+  strlcpy(out_path, dir, out_path_size);
+  if (out_path[0] && out_path[strlen(out_path) - 1] != '/' &&
+      strlcat(out_path, "/", out_path_size) >= out_path_size)
+    return false;
+  if (strlcat(out_path, chosen, out_path_size) >= out_path_size)
+    return false;
+  if (out_vtt)
+    *out_vtt = chosen_ext_rank == 1;
+  return true;
+}
+
+static FILE *preview_audio_lyrics_fopen(const char *path) {
+#ifdef TARGET_SIM
+  unsigned long winerr = 0;
+  return sim_fopen_utf8(path, "rb", &winerr);
+#else
+  return fopen(path, "rb");
+#endif
+}
+
+static bool preview_audio_read_sidecar(const char *audio_path,
+                                        audio_meta_result_t *res) {
+  char path[AUDIO_PATH_MAX];
+  bool is_vtt = false;
+  if (!preview_audio_find_lyric_sidecar(audio_path, path, sizeof(path), &is_vtt))
+    return false;
+  FILE *file = preview_audio_lyrics_fopen(path);
+  if (!file)
+    return false;
+  uint8_t *raw = (uint8_t *)platform_malloc_prefer_psram(LRC_RAW_MAX);
+  if (!raw) {
+    fclose(file);
+    return false;
+  }
+  size_t count = fread(raw, 1, LRC_RAW_MAX - 1, file);
+  bool truncated = count == LRC_RAW_MAX - 1 && fgetc(file) != EOF;
+  bool read_error = ferror(file) != 0;
+  fclose(file);
+  if (read_error || count == 0) {
+    platform_free(raw);
+    return false;
+  }
+  if (truncated) {
+    size_t complete = 0;
+    for (size_t i = 0; i < count; i++) {
+      if (raw[i] == '\r' || raw[i] == '\n')
+        complete = i + 1;
+    }
+    if (complete > 0)
+      count = complete;
+    PREVIEW_AUDIO_LOGW("lyrics sidecar truncated at %u bytes: %s",
+                       (unsigned)count, path);
+  }
+
+  size_t bom_skip = 0;
+  size_t sample_len = count < TEXT_ENCODING_DETECT_SAMPLE
+                          ? count
+                          : TEXT_ENCODING_DETECT_SAMPLE;
+  text_encoding_t encoding =
+      text_encoding_detect(raw, sample_len, &bom_skip);
+  if (bom_skip > count)
+    bom_skip = count;
+  size_t decoded = text_encoding_decode_to_utf8(
+      encoding, raw + bom_skip, count - bom_skip, res->lyrics,
+      sizeof(res->lyrics));
+  platform_free(raw);
+  if (decoded == 0)
+    return false;
+  res->lyrics_vtt = is_vtt;
+  return true;
+}
+
 static audio_meta_result_t *preview_audio_meta_parse(const char *path) {
   audio_meta_result_t *res =
       (audio_meta_result_t *)platform_malloc_prefer_psram(sizeof(*res));
@@ -324,6 +529,8 @@ static audio_meta_result_t *preview_audio_meta_parse(const char *path) {
 
   if (has_tags && tags && tags->lyrics[0]) {
     strlcpy(res->lyrics, tags->lyrics, sizeof(res->lyrics));
+  } else {
+    preview_audio_read_sidecar(path, res);
   }
 
   res->has_cover =
@@ -536,7 +743,10 @@ static void preview_audio_meta_consume_result(void) {
   if (s_ui.tag_artist_label && lv_obj_is_valid(s_ui.tag_artist_label))
     lv_label_set_text(s_ui.tag_artist_label, s_tag_cache.artist);
 
-  preview_audio_lrc_parse(res->lyrics[0] ? res->lyrics : NULL);
+  if (res->lyrics[0] && res->lyrics_vtt)
+    preview_audio_lrc_parse_vtt(res->lyrics);
+  else
+    preview_audio_lrc_parse(res->lyrics[0] ? res->lyrics : NULL);
   preview_audio_lrc_seek_reset();
 
   if (res->has_cover && res->cover.pixels) {
@@ -613,17 +823,14 @@ static void preview_audio_update_ui(bool force) {
     dur = 1;
   int progress = (int32_t)(pos * 100 / dur);
 
-  bool lrc_has = preview_audio_lrc_has_data();
   audio_track_info_t ti = {0};
   bool have_ti = audio_get_track_info(&ti);
   if (!s_last_ti_valid || have_ti != s_last_ti_valid ||
-      memcmp(&ti, &s_last_ti, sizeof(ti)) != 0 ||
-      lrc_has != s_last_lrc_flag) {
-    audio_tag_format_tech(s_tech_buf, sizeof(s_tech_buf), have_ti ? &ti : NULL,
-                           lrc_has);
+      memcmp(&ti, &s_last_ti, sizeof(ti)) != 0) {
+    audio_tag_format_tech(s_tech_buf, sizeof(s_tech_buf),
+                          have_ti ? &ti : NULL);
     s_last_ti = ti;
     s_last_ti_valid = have_ti;
-    s_last_lrc_flag = lrc_has;
   }
 
   audio_ui_snap_t snap = {

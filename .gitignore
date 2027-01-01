@@ -1,5 +1,6 @@
-# Build folder
+# Build folders
 launcher/build
+launcher/tests/build
 .cache/
 
 # Backup sdkconfig

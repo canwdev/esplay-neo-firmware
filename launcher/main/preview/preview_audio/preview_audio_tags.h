@@ -41,13 +41,10 @@ void audio_tag_cache_from_id3(audio_tag_cache_t *cache,
  *
  * Writes into @a buf and returns the number of characters written
  * (excluding the NUL terminator).  When @a ti is NULL or has
- * sample_rate_hz == 0, a placeholder string is written instead.
- *
- * @param has_lrc  When true, " LRC" is appended to the formatted string.
+ * sample_rate_hz == 0, "Stopped" is written instead.
  */
 int audio_tag_format_tech(char *buf, size_t buf_sz,
-                           const audio_track_info_t *ti,
-                           bool has_lrc);
+                           const audio_track_info_t *ti);
 
 #ifdef __cplusplus
 }
